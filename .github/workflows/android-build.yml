@@ -27,7 +27,13 @@ jobs:
         run: |
           sdkmanager --version
           sdkmanager --install "ndk;27.1.12297006"
-
+          
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+          pkg-config --modversion alsa
+          
       - name: Setup Rust
         run: |
           rustup show
