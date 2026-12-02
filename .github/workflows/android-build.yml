@@ -1,0 +1,65 @@
+name: Build Couchjet Android
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android NDK
+        run: |
+          set +o pipefail
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager --install "ndk;27.1.12297006"
+
+      - name: Setup Rust
+        run: |
+          rustup show
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+
+      - name: Generate test signing key
+        run: |
+          keytool -genkeypair \
+            -keystore "$RUNNER_TEMP/couchjet-test.jks" \
+            -storetype JKS \
+            -storepass android \
+            -keypass android \
+            -alias couchjet \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 3650 \
+            -dname "CN=Couchjet Test"
+
+      - name: Build Android APK
+        working-directory: apps/android
+        env:
+          COUCHJET_KEYSTORE: ${{ runner.temp }}/couchjet-test.jks
+          COUCHJET_KEYSTORE_PASSWORD: android
+          COUCHJET_KEY_ALIAS: couchjet
+          COUCHJET_KEY_PASSWORD: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease -Pcouchjet.posthogKey=
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Couchjet-Android-ARM64
+          path: apps/android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
