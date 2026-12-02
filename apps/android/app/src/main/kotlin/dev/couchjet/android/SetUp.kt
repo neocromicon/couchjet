@@ -118,8 +118,8 @@ object Pairing {
     }
 
     /** Registers with the console and saves its keys. Takes up to about 10 s. */
-    suspend fun pair(context: Context, address: String, pin: String) {
-        val account = accountId(context) ?: throw NotSignedIn()
+    suspend fun pair(context: Context, address: String, pin: String, localAccountId: String? = null) {
+        val account = localAccountId ?: accountId(context) ?: throw NotSignedIn()
         val dir = File(context.filesDir, "keys").apply { mkdirs() }.absolutePath
         withContext(Dispatchers.IO) { pairConsole(address, pin, account, dir) }
     }
@@ -140,6 +140,26 @@ object Pairing {
 }
 
 class NotSignedIn : Exception("not signed in")
+
+/** Remote Play requires exactly eight little-endian account-ID bytes, encoded as Base64.
+ * A decimal PSN user ID is accepted too. No token is created or stored by manual pairing.
+ */
+internal fun normalizeLocalAccountId(input: String): String? {
+    val value = input.trim()
+    if (value.isEmpty()) return null
+    if (value.all { it in '0'..'9' }) {
+        val number = value.toULongOrNull() ?: return null
+        if (number == 0uL) return null
+        val bytes = ByteArray(8) { i -> (number shr (i * 8)).toByte() }
+        return android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+    }
+    if (!Regex("[A-Za-z0-9+/]{11}=?").matches(value)) return null
+    val bytes = runCatching { android.util.Base64.decode(value, android.util.Base64.DEFAULT) }.getOrNull()
+        ?: return null
+    if (bytes.size != 8 || bytes.all { it == 0.toByte() }) return null
+    val canonical = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+    return canonical.takeIf { it.trimEnd('=') == value.trimEnd('=') }
+}
 
 /** HTTPS on sony.com, playstation.com or sonyentertainmentnetwork.com, or a subdomain of one. */
 fun isSonyPage(url: android.net.Uri): Boolean = isSonyHost(url.scheme, url.host)
@@ -169,6 +189,10 @@ fun SetUpSheet(console: Console, onPaired: () -> Unit, close: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var account by remember { mutableStateOf(Pairing.accountId(context)) }
+    var manualMode by remember { mutableStateOf(false) }
+    var manualId by remember { mutableStateOf("") }
+    val localAccountId = if (manualMode) normalizeLocalAccountId(manualId) else null
+    val canPair = if (manualMode) localAccountId != null else account != null
     var signingIn by remember { mutableStateOf(false) }
     val codeState = rememberTextFieldState()
     val code = codeState.text.toString()
@@ -185,7 +209,7 @@ fun SetUpSheet(console: Console, onPaired: () -> Unit, close: () -> Unit) {
     Sheet(onDismissRequest = { if (!busy) close() }, sheetState = sheetState) {
         Column(Modifier.padding(horizontal = Layout.gutter).padding(bottom = 28.dp).imePadding()) {
             Text("Set Up ${console.name}", style = Type.screen.copy(fontSize = 26.sp))
-            if (account == null) {
+            if (account == null && !manualMode) {
                 Text(
                     "Step 1 of 2. Sign in to PlayStation Network so your PlayStation knows ${context.thisDevice} is yours. " +
                         "Your password goes to Sony, not to Couchjet. Then you’ll type a code from " +
@@ -197,9 +221,10 @@ fun SetUpSheet(console: Console, onPaired: () -> Unit, close: () -> Unit) {
                     Spacer(Modifier.width(8.dp))
                     PrimaryButton("Sign In", { signingIn = true })
                 }
+                QuietButton("Enter PSN account ID (local only)", { manualMode = true }, modifier = Modifier.padding(top = 8.dp))
             } else {
                 val submit = {
-                    if (code.length == 8 && !busy) {
+                    if (code.length == 8 && canPair && !busy) {
                         busy = true
                         error = null
                         scope.launch {
@@ -207,7 +232,7 @@ fun SetUpSheet(console: Console, onPaired: () -> Unit, close: () -> Unit) {
                                 // Rust finishes and saves the keys even if the sheet goes away, so
                                 // the app records it either way.
                                 withContext(NonCancellable) {
-                                    Pairing.pair(context, console.address, code)
+                                    Pairing.pair(context, console.address, code, localAccountId)
                                     onPaired()
                                 }
                                 close()
@@ -222,6 +247,25 @@ fun SetUpSheet(console: Console, onPaired: () -> Unit, close: () -> Unit) {
                         }
                     }
                 }
+                if (manualMode) {
+                    Text(
+                        "Local pairing only. Enter your PSN account ID (Base64 or decimal user ID), not your online name or password. Internet play still requires PSN sign-in.",
+                        style = Type.body, color = Tone.secondary, modifier = Modifier.padding(top = 8.dp),
+                    )
+                    OutlinedTextField(
+                        value = manualId,
+                        onValueChange = { manualId = it; error = null },
+                        enabled = !busy,
+                        singleLine = true,
+                        label = { Text("PSN account ID") },
+                        isError = manualId.isNotBlank() && localAccountId == null,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next),
+                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    )
+                    if (manualId.isNotBlank() && localAccountId == null) {
+                        Text("Enter a valid 8-byte Base64 account ID or numeric PSN user ID.", style = Type.body, color = Tone.danger)
+                    }
+                }
                 Text(
                     // The code screen is in the console's own menus: a console at rest has to be woken first.
                     (if (console.state == ConsoleState.Resting) "Turn on ${console.name} first. " else "") +
@@ -233,11 +277,17 @@ fun SetUpSheet(console: Console, onPaired: () -> Unit, close: () -> Unit) {
                 CodeField(codeState, enabled = !busy, onDone = { submit() })
                 error?.let { Text(it, style = Type.body, color = Tone.danger, modifier = Modifier.padding(top = 10.dp)) }
                 QuietButton(
-                    "Use a different PlayStation Network account",
+                    if (manualMode) "Use PSN sign-in instead" else "Use a different PlayStation Network account",
                     {
                         if (!busy) {
-                            Pairing.signOut(context)
-                            account = null
+                            if (manualMode) {
+                                manualMode = false
+                                manualId = ""
+                            } else {
+                                Pairing.signOut(context)
+                                account = null
+                            }
+                            codeState.clearText()
                             error = null
                         }
                     },
@@ -250,7 +300,7 @@ fun SetUpSheet(console: Console, onPaired: () -> Unit, close: () -> Unit) {
                 ) {
                     QuietButton("Cancel", { if (!busy) close() })
                     Spacer(Modifier.width(8.dp))
-                    PrimaryButton(if (busy) "Setting Up…" else "Set Up", { submit() }, enabled = code.length == 8 && !busy)
+                    PrimaryButton(if (busy) "Setting Up…" else "Set Up", { submit() }, enabled = code.length == 8 && canPair && !busy)
                 }
             }
         }
