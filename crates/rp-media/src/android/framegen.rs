@@ -360,7 +360,14 @@ impl Due {
     }
 
     /// Hands over what is due at `now`, the generated frame first.
-    fn present(&mut self, gl: &mut Gl, shared: &Shared, report: &mut Report, now: f64) {
+    fn present(
+        &mut self,
+        gl: &mut Gl,
+        shared: &Shared,
+        report: &mut Report,
+        now: f64,
+        pacer: &mut Pacer,
+    ) {
         if let Some(at) = self.generated {
             if now < at - GENERATED_EARLY {
                 return;
@@ -369,6 +376,9 @@ impl Due {
             if !ready && now - at <= GENERATED_LATE {
                 self.retry = Some(now + 0.0005);
                 return;
+            }
+            if let Some(cost) = gl.completion_cost_us() {
+                report.rests += u32::from(pacer.ran(if ready { cost } else { cost.max(34_000) }));
             }
             self.retry = None;
             self.generated = None;
@@ -409,11 +419,18 @@ impl Due {
     }
 
     /// Waits for everything to have its turn: the back buffer is needed for the next picture.
-    fn settle(&mut self, gl: &mut Gl, shared: &Shared, report: &mut Report, stop: &AtomicBool) {
+    fn settle(
+        &mut self,
+        gl: &mut Gl,
+        shared: &Shared,
+        report: &mut Report,
+        stop: &AtomicBool,
+        pacer: &mut Pacer,
+    ) {
         while let Some(next) = self.next() {
             let now = seconds();
             if next <= now {
-                self.present(gl, shared, report, now);
+                self.present(gl, shared, report, now, pacer);
             } else if stop.load(Relaxed) {
                 return;
             } else {
@@ -523,6 +540,15 @@ fn run(
     // shown the moment they arrive.
     let mut through = always;
     let mut report = Report::default();
+    crate::frame_quality::pin(
+        "media_start",
+        format!(
+            "media_start received_process={} submitted={} decoded={} (carry-in retained for window reconciliation)",
+            crate::frame_quality::received_total(),
+            c.submitted.load(Relaxed),
+            c.decoded.load(Relaxed)
+        ),
+    );
 
     while !stop.load(Relaxed) {
         if gl.refused() {
@@ -534,7 +560,7 @@ fn run(
             );
         }
         let now = seconds();
-        due.present(&mut gl, shared, &mut report, now);
+        due.present(&mut gl, shared, &mut report, now, &mut pacer);
         let Some((image, replaced)) = newest(reader, &mut report.life) else {
             let until = due
                 .next()
@@ -608,7 +634,7 @@ fn run(
             Turn::Show { between } => {
                 // One frame at a time waits for its slot; the one before goes out first, at
                 // its own time.
-                due.settle(&mut gl, shared, &mut report, stop);
+                due.settle(&mut gl, shared, &mut report, stop, &mut pacer);
                 let made = before.as_ref().filter(|_| between).is_some_and(|earlier| {
                     report.life.event(frame.pts_us, "eligible_pair");
                     report.life.plan(frame.pts_us);

@@ -1150,6 +1150,18 @@ impl Gl {
     pub(super) fn async_pipeline(&self) -> bool {
         self.retirement.enabled.get()
     }
+    pub(super) fn completion_cost_us(&mut self) -> Option<u64> {
+        let cost = self
+            .completion_started
+            .take()
+            .map(|t| t.elapsed().as_micros() as u64);
+        if let Some(cost) = cost {
+            if self.auto_load {
+                self.load.update(cost as f64 / 1000.0);
+            }
+        }
+        cost
+    }
     pub(super) fn generated_ready(&mut self) -> bool {
         self.retirement.collect(false);
         if self.completion.is_null() {
@@ -1203,6 +1215,7 @@ impl Gl {
         if !self.able(later) || earlier.layout != later.layout {
             return false;
         }
+        let generation_started = std::time::Instant::now();
         let adaptive_start = self.auto_load.then(std::time::Instant::now);
         let wall = self.profiler.stamp();
         self.profiler.begin(0);
@@ -1259,7 +1272,7 @@ impl Gl {
                     glDeleteSync(self.completion);
                 }
                 self.completion = glFenceSync(0x9117, 0);
-                self.completion_started = Some(std::time::Instant::now());
+                self.completion_started = Some(generation_started);
                 glFlush();
                 if self.completion.is_null() {
                     glFinish();
@@ -1270,6 +1283,9 @@ impl Gl {
             }
             glGetError()
         };
+        if error == 0x0507 {
+            self.retirement.fault.set(true);
+        }
         if error != 0 {
             if self.quality.take().is_some() {
                 // Discard this generated frame, then try the unchanged reference
@@ -1284,7 +1300,9 @@ impl Gl {
                 self.complain("making a frame failed, no more are made", error.into());
             }
         }
-        if let Some(start) = adaptive_start {
+        if !self.async_pipeline()
+            && let Some(start) = adaptive_start
+        {
             self.load.update(start.elapsed().as_secs_f64() * 1000.0);
         }
         self.profiler.cpu(0, finish);

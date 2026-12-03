@@ -202,34 +202,35 @@ impl Profiler {
         s.collecting = false;
         s.frames += 1;
         if let Some(api) = s.api.as_ref()
-            && let Some((id, _)) = s.pending.last() {
-                let mut ready = 0;
-                unsafe { (api.get)(*id, 0x8867, &mut ready) };
-                if ready != 0 {
-                    let get64 = api.get64;
-                    let mut d = 0;
-                    unsafe { glGetIntegerv(0x8FBB, &mut d) };
-                    if d != 0 {
-                        s.disjoint += 1;
-                    }
-                    let pending = std::mem::take(&mut s.pending);
-                    for (id, stage) in pending {
-                        if d == 0 {
-                            let mut ns = 0;
-                            unsafe { get64(id, 0x8866, &mut ns) };
-                            if ns > 0 {
-                                push(&mut s.gpu[stage], ns);
-                                s.valid += 1;
-                            } else {
-                                s.invalid += 1;
-                            }
+            && let Some((id, _)) = s.pending.last()
+        {
+            let mut ready = 0;
+            unsafe { (api.get)(*id, 0x8867, &mut ready) };
+            if ready != 0 {
+                let get64 = api.get64;
+                let mut d = 0;
+                unsafe { glGetIntegerv(0x8FBB, &mut d) };
+                if d != 0 {
+                    s.disjoint += 1;
+                }
+                let pending = std::mem::take(&mut s.pending);
+                for (id, stage) in pending {
+                    if d == 0 {
+                        let mut ns = 0;
+                        unsafe { get64(id, 0x8866, &mut ns) };
+                        if ns > 0 {
+                            push(&mut s.gpu[stage], ns);
+                            s.valid += 1;
                         } else {
                             s.invalid += 1;
                         }
-                        s.free.push(id);
+                    } else {
+                        s.invalid += 1;
                     }
+                    s.free.push(id);
                 }
             }
+        }
         if s.frames.is_multiple_of(120) {
             let names = [
                 "luma",
@@ -261,7 +262,7 @@ impl Profiler {
                     .into(),
             );
             for (i, name) in [
-                "finish_wait",
+                "completion_fence_or_finish_cpu",
                 "detector_readback",
                 "buffer_release",
                 "egl_swap",

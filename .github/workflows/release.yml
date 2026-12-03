@@ -171,13 +171,13 @@ jobs:
         run: |
           APK="dist-extra/Couchjet-$VERSION.apk"
           BASE="https://github.com/${GITHUB_REPOSITORY}/releases"
-          jq -n --arg version "$VERSION" --argjson build "$BUILD" \
+          jq -n --arg version "$VERSION" --argjson androidBuild "$ANDROID_VERSION_CODE" --argjson build "$BUILD" \
             --arg apk "$BASE/download/${GITHUB_REF_NAME}/Couchjet-$VERSION.apk" \
             --argjson size "$(stat -f %z "$APK")" \
             --arg sha256 "$(shasum -a 256 "$APK" | cut -d' ' -f1)" \
             --arg page "$BASE/tag/${GITHUB_REF_NAME}" \
             '{version: $version,
-              android: {versionCode: $build, url: $apk, size: $size, sha256: $sha256},
+              android: {versionCode: $androidBuild, url: $apk, size: $size, sha256: $sha256},
               ipad: {build: $build, page: $page}}' > dist/updates.json
       - name: iPad and iPhone sideloading source (altstore.json)
         run: |

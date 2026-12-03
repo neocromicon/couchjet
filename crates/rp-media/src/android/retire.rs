@@ -121,13 +121,19 @@ impl Retirement {
         if sync.is_null() {
             unsafe { glFinish() };
             self.enabled.set(false);
-            Self::release(Item {
+            let item = Item {
                 texture,
                 image,
                 display,
                 sync,
                 _buffer: buffer,
-            });
+            };
+            if unsafe { glGetError() } == 0x0507 {
+                self.fault.set(true);
+                self.queue.borrow_mut().push_back(item);
+            } else {
+                Self::release(item);
+            }
         } else {
             self.queue.borrow_mut().push_back(Item {
                 texture,
