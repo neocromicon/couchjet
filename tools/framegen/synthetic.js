@@ -58,6 +58,7 @@ try {
       if(!(mask&3))defines+='#define NO_MASK\n';
       program('analyze.frag',defines);program(p===4?'mobile_filter.frag':'filter.frag',defines);program(p===4?'mobile.frag':'adaptive.frag',defines);
     }
+    const refineMobile=program("mobile_filter.frag","#define PERFORMANCE\n#define REFINE_ONLY\n");
     const crop=[0,0,1,1],bounds=[0.5/W,0.5/H,1-0.5/W,1-0.5/H],cell=[4/W,4/H];
     function pyramid(frame) {
         const result=[];
@@ -108,6 +109,13 @@ try {
         const row={scene:kind,duplicate_mae:mae(lb,gt),original_mae:mae(original,gt),profiles:[]};
         for(let p=1;p<=4;p++) {
             draw(filters[p-1],filtered,[['flow',flow],['luma_earlier',ep[0]],['luma_later',lp[0]],['earlier',e],['later',l]],common);
+            if(p===4){
+                draw(filters[p-1],filtered,[['flow',flow],['luma_earlier',ep[0]],['luma_later',lp[0]],['earlier',e],['later',l]],{...common,refine_enabled:[0]});
+                const refined=texture(flow.w,flow.h,null,false);
+                draw(refineMobile,refined,[['flow',filtered],['luma_earlier',ep[0]],['luma_later',lp[0]],['earlier',e],['later',l]],common);
+                // Copy through a shader to avoid a framebuffer feedback loop.
+                gl.bindFramebuffer(gl.READ_FRAMEBUFFER,refined.f);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,filtered.f);gl.blitFramebuffer(0,0,flow.w,flow.h,0,0,flow.w,flow.h,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+            }
             const dims=(p===1||p===4)?[flow.w,flow.h]:p===2?[W/8,H/8]:[W/4,H/4];
             const masks=texture(...dims),history=texture(...dims);
             const ai=[['flow',filtered],['luma_earlier',ep[0]],['luma_later',lp[0]],['history',history]];
@@ -116,8 +124,8 @@ try {
             draw(adaptive[p-1],out,inputs,common);const made=read(out);
             check(made.every((v,i)=>i%4!==3||v===255),kind+' alpha');
             if(kind==='static')check(mae(made,gt)<1,'static preservation profile '+p);
-            if(kind==='pan'&&p<4)check(mae(made,gt)<row.duplicate_mae,'pan must improve over duplication profile '+p);
-            if(p<4&&['pan','lines','grid','repetition','overlap','reveal'].includes(kind))check(mae(made,gt)<row.original_mae*1.01,'regression against Original: '+kind+' '+p);
+            if(kind==='pan')check(mae(made,gt)<row.duplicate_mae,'pan must improve over duplication profile '+p);
+            if(['pan','lines','grid','repetition','overlap','reveal'].includes(kind))check(mae(made,gt)<row.original_mae*1.01,'regression against Original: '+kind+' '+p);
             if(kind!=='static'&&kind!=='cut'&&kind!=='reverse')check(mae(made,lb)>.1,'generated image must differ from duplicate '+kind+' '+p);
             row.profiles.push({profile:p,mae:mae(made,gt),difference_from_duplicate:mae(made,lb)});
             if(p===4) {

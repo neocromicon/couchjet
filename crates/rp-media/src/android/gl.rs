@@ -238,6 +238,7 @@ struct Quality {
     config: Config,
     analyze: Program,
     filter: Program,
+    refine:Option<Program>,
     reconstruct: Program,
     masks: [Target; 2],
     next: usize,
@@ -282,6 +283,7 @@ impl Quality {
                     c"later",
                 ],
             )?,
+            refine:if config.profile==4 {Some(Program::new("mobile_refine",&format!("{defines}#define REFINE_ONLY\n"),include_str!("shaders/mobile_filter.frag"),&[c"flow",c"luma_earlier",c"luma_later",c"earlier",c"later"])?)}else{None},
             reconstruct: Program::new(
                 "adaptive.frag",
                 &defines,
@@ -1145,7 +1147,7 @@ impl Gl {
         q.filter.set(c"flip", &[0.0]);
         q.filter.set(c"cell", &cell);
         q.filter.set(c"options", &q.options());
-        q.filter.set(c"refine_enabled", &[if self.auto_load&&self.load.reduced(){0.0}else{1.0}]);
+        q.filter.set(c"refine_enabled", &[0.0]);
         q.filter.set(c"crop", &later.crop);
         q.filter.set(c"bounds", &later.bounds);
         bind(0, GL_TEXTURE_2D, self.flow[0].texture);
@@ -1155,6 +1157,13 @@ impl Gl {
         bind(4, GL_TEXTURE_EXTERNAL_OES, later.texture);
         self.draw(Some(&self.smooth));
         self.profiler.end();
+        let vectors=if let Some(refine)=q.refine.as_ref().filter(|_|!(self.auto_load&&self.load.reduced())) {
+            self.profiler.begin(5);
+            refine.select(); refine.set(c"flip",&[0.0]); refine.set(c"cell",&cell);
+            refine.set(c"crop",&later.crop);refine.set(c"bounds",&later.bounds);refine.set(c"refine_enabled",&[1.0]);
+            bind(0,GL_TEXTURE_2D,self.smooth.texture);
+            self.draw(Some(&self.flow[0]));self.profiler.end();self.flow[0].texture
+        }else{self.smooth.texture};
         if q.config.features&3!=0 || q.config.debug!=0 {
         self.profiler.begin(3);
         q.analyze.select();
@@ -1162,7 +1171,7 @@ impl Gl {
         q.analyze.set(c"cell", &cell);
         q.analyze.set(c"options", &q.options());
         q.analyze.set(c"tuning", &tuning);
-        bind(0, GL_TEXTURE_2D, self.smooth.texture);
+        bind(0, GL_TEXTURE_2D, vectors);
         bind(1, GL_TEXTURE_2D, self.levels[before][0].texture);
         bind(2, GL_TEXTURE_2D, self.levels[after][0].texture);
         bind(3, GL_TEXTURE_2D, q.masks[1 - q.next].texture);
@@ -1214,7 +1223,7 @@ impl Gl {
         q.reconstruct.set(c"debug_view", &[q.config.debug as f32]);
         bind(0, GL_TEXTURE_EXTERNAL_OES, earlier.texture);
         bind(1, GL_TEXTURE_EXTERNAL_OES, later.texture);
-        bind(2, GL_TEXTURE_2D, self.smooth.texture);
+        bind(2, GL_TEXTURE_2D, vectors);
         bind(3, GL_TEXTURE_2D, self.levels[before][0].texture);
         bind(4, GL_TEXTURE_2D, self.levels[after][0].texture);
         bind(5, GL_TEXTURE_2D, q.masks[q.next].texture);

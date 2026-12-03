@@ -13,7 +13,7 @@ struct Pending { id:u32, stage:usize, valid:bool, age:u32 }
 struct State {
     api:Option<(Gen,Begin,End,Get,Get64)>,
     pending:Vec<Pending>, free:Vec<u32>, active:Option<(u32,usize)>,
-    gpu:[u64;5], counts:[u32;5], cpu:[u128;6], cpu_counts:[u32;6], frames:u32,
+    gpu:[u64;6], counts:[u32;6], cpu:[u128;6], cpu_counts:[u32;6], frames:u32,
 }
 pub(super) struct Profiler { on:bool, state:RefCell<State> }
 impl Profiler {
@@ -21,6 +21,8 @@ impl Profiler {
         crate::frame_quality::reset_report();
         let on=crate::frame_quality::profiling();
         crate::frame_quality::note(format!("profiling_enabled={on}"));
+        let c=crate::frame_quality::current();
+        crate::frame_quality::note(format!("requested_profile={} features={} debug={} effective_original={} auto_load={}",c.profile,c.features,c.debug,c.profile==0||c.features==0,crate::frame_quality::auto_load()));
         let mut api=None;
         if on {
             // SAFETY: current context, driver-owned extension string and functions.
@@ -37,7 +39,7 @@ impl Profiler {
             }
             crate::frame_quality::note(format!("GPU profiling timer_queries={} total=nonoverlapping_stage_sum refinement=fused_with_filter_or_not_executed",api.is_some()));
         }
-        Self {on,state:RefCell::new(State {api,pending:Vec::new(),free:Vec::new(),active:None,gpu:[0;5],counts:[0;5],cpu:[0;6],cpu_counts:[0;6],frames:0})}
+        Self {on,state:RefCell::new(State {api,pending:Vec::new(),free:Vec::new(),active:None,gpu:[0;6],counts:[0;6],cpu:[0;6],cpu_counts:[0;6],frames:0})}
     }
     pub fn begin(&self,stage:usize) {
         if !self.on{return}
@@ -66,7 +68,7 @@ impl Profiler {
             unsafe{glGetIntegerv(0x8FBB,&mut disjoint)};
             if disjoint!=0 {
                 for p in &mut s.pending{p.valid=false;}
-                s.gpu=[0;5];s.counts=[0;5];
+                s.gpu=[0;6];s.counts=[0;6];
                 crate::frame_quality::note("GPU disjoint: pending samples discarded".into());
             }
             let pending=std::mem::take(&mut s.pending);
@@ -82,7 +84,7 @@ impl Profiler {
         }
         s.frames+=1;
         if s.frames.is_multiple_of(120) {
-            let names=["luma","matching","filter_with_fused_refinement","analysis","reconstruction"];
+            let names=["luma","matching","filter_with_fused_refinement","analysis","reconstruction","optional_refinement"];
             let mut total=0.0;
             for (i,name) in names.iter().enumerate(){
                 if s.counts[i]>0 {let ms=s.gpu[i] as f64/s.counts[i] as f64/1e6;total+=ms;crate::frame_quality::note(format!("gpu_ms {name}={ms:.3} samples={}",s.counts[i]));}
@@ -91,7 +93,7 @@ impl Profiler {
             for (i,name) in ["finish_wait","detector_readback","buffer_release_finish","egl_swap","framegen_cpu_wall","presentation_planning"].iter().enumerate(){
                 if s.cpu_counts[i]>0 {crate::frame_quality::note(format!("cpu_ms {name}={:.3} samples={}",s.cpu[i] as f64/s.cpu_counts[i] as f64/1e6,s.cpu_counts[i]));}
             }
-            s.gpu=[0;5];s.counts=[0;5];s.cpu=[0;6];s.cpu_counts=[0;6];
+            s.gpu=[0;6];s.counts=[0;6];s.cpu=[0;6];s.cpu_counts=[0;6];
         }
     }
 }

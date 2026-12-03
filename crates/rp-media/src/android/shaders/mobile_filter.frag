@@ -1,5 +1,5 @@
-// Five complete donor vectors, four cheap R8 luma taps per candidate.
-// No external RGB patch search, no 9-element arrays, no quadratic medoid.
+// Five complete donors with four RGB taps; no 9-element arrays/quadratic medoid.
+// REFINE_ONLY is a separately timed, skippable low-resolution refinement pass.
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
 uniform samplerExternalOES earlier;
@@ -22,7 +22,7 @@ vec2 offsetAt(int i) {
 float errorAt(vec2 v,bool f) {
     float sum=0.0;
     for(int i=1;i<=4;i++) {
-        vec2 p=uv+offsetAt(i)*cell;
+        vec2 p=uv+vec2(float((i-1)%2)*2.0-1.0,float((i-1)/2)*2.0-1.0)*cell;
         vec2 cp=clamp(crop.xy+p*crop.zw,bounds.xy,bounds.zw);
         vec2 cq=clamp(crop.xy+(p+v*cell)*crop.zw,bounds.xy,bounds.zw);
         vec3 a=f?texture(earlier,cp).rgb:texture(later,cp).rgb;
@@ -35,6 +35,7 @@ vec2 choose(bool f) {
     vec4 own=(texture(flow,uv)*255.0-FLOW_ZERO)/FLOW_SCALE;
     vec2 best=f?own.xy:own.zw;
     float least=errorAt(best,f);
+#ifndef REFINE_ONLY
     float guide=f?texture(luma_earlier,uv).r:texture(luma_later,uv).r;
     for(int i=1;i<=4;i++) {
         vec2 p=uv+offsetAt(i)/vec2(textureSize(flow,0));
@@ -47,6 +48,7 @@ vec2 choose(bool f) {
 #endif
         if(score<least){least=score;best=candidate;}
     }
+#endif
     // At most a cross refinement, only for a visibly poor correspondence.
     if(refine_enabled>0.5 && least>0.035) {
         vec2 prediction=best;
