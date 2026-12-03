@@ -2,12 +2,28 @@
 import collections
 import json
 import math
+import re
 from pathlib import Path
 import statistics
 
 TERMINALS = {'compute_failed', 'scheduler_no_room', 'slot_expired_ready_at_poll',
              'slot_expired_gpu_pending', 'egl_generated', 'egl_generated_failed',
              'hidden_generated', 'cadence_cancelled', 'stream_stop'}
+
+
+def report_context(folder):
+    """Parse complete text reports too; keep their cumulative lifetime explicit."""
+    folder=Path(folder)
+    text=(folder/'report.txt').read_text(encoding='utf-8',errors='replace') if (folder/'report.txt').exists() else ''
+    log=(folder/'logcat.txt').read_text(encoding='utf-8',errors='replace') if (folder/'logcat.txt').exists() else ''
+    numbers=lambda line:{k:float(v) if '.' in v else int(v) for k,v in re.findall(r'([A-Za-z0-9_]+)=(-?\d+(?:\.\d+)?)',line)}
+    video=[numbers(line) for line in (text+'\n'+log).splitlines() if 'video dec=' in line]
+    headers=[line.strip() for line in text.splitlines() if any(key in line for key in ('profiling_enabled=','effective_profile=','stable_source_clock=','reader_handoff=','hybrid_retirement='))]
+    errors=[line.strip() for line in log.splitlines() if re.search(r'FATAL EXCEPTION|framegen:.*(?:failed|error)|OpenGL error|EGL.*(?:failed|error)',line,re.I)]
+    return dict(native_configuration_lines=list(dict.fromkeys(headers)),
+                session_max_decoder_errors=max((v.get('errors',0) for v in video),default=None),
+                last_video_diagnostic=video[-1] if video else None, error_lines=errors,
+                note='Text video counters are cumulative session diagnostics, never a subtraction from sliding-window FPS or another epoch')
 
 
 def percentile(values, p):
@@ -107,14 +123,17 @@ def analyze(folder, start=None, end=None):
         vals = [t[key] for t in tel if isinstance(t.get(key), (int, float))]
         thermal[key] = dict(distribution(vals), first=vals[0] if vals else None, last=vals[-1] if vals else None)
     thermal['cpu_pct_one_core'] = distribution([(b['cpu_time_ms']-a['cpu_time_ms'])/((b['at_ns']-a['at_ns'])/1e6)*100 for a,b in zip(tel,tel[1:])])
-    valid = meta.get('phase') == 'done' and meta.get('configuration_restored') and bool(samples) and not native.get('fatal') and not native.get('event_overflow') and not native.get('display_overflow')
+    context=report_context(folder)
+    watch=json.loads((folder/'host-error-watch.json').read_text(encoding='utf-8')) if (folder/'host-error-watch.json').exists() else {}
+    valid = meta.get('phase') == 'done' and meta.get('configuration_restored') and bool(samples) and not native.get('fatal') and not native.get('event_overflow') and not native.get('display_overflow') and not watch.get('reason') and (context['session_max_decoder_errors'] or 0)<3
     return dict(meta=meta, valid=bool(valid), window=dict(start_ns=start, end_ns=end, seconds=(end-start)/1e9,
                 stats_seconds=sum(s['at_ns']-s['interval_start_ns'] for s in samples)/1e9, stats_samples=len(samples)),
                 metrics=metrics, compositor=actual, lifecycle=lifecycle(events,start,end),
                 codec_window_counts=counters(window,1), codec_at_start=codec_balance([e for e in events if e[1]<start]),
                 codec_at_end=codec_balance([e for e in events if e[1]<end]), codec_after_stop=codec_balance(events),
                 acquire_wait_us=distribution([e[4] for e in window if e[0]==2 and e[3]=='acquire_wait_us']),
-                telemetry=thermal, capture={k:v for k,v in native.items() if k not in ('events','presentations')})
+                telemetry=thermal, text_report=context, host_error_watch=watch,
+                capture={k:v for k,v in native.items() if k not in ('events','presentations')})
 
 
 def compare(root):
@@ -122,12 +141,18 @@ def compare(root):
     runs = []
     for meta in sorted(root.glob('*/meta.json')):
         row = analyze(meta.parent)
+        if row.get('window',{}).get('seconds',0)>=900:
+            start=row['window']['start_ns'];end=row['window']['end_ns']
+            row['long_windows']={}
+            for label,a,b in [('first_minute',start,start+60_000_000_000),('last_minute',end-60_000_000_000,end)]:
+                part=analyze(meta.parent,a,b)
+                row['long_windows'][label]={k:part[k] for k in ('window','metrics','compositor','telemetry','lifecycle')}
         (meta.parent/'analysis.json').write_text(json.dumps(row,indent=2),encoding='utf-8')
         runs.append(row)
     groups = collections.defaultdict(list)
     for r in runs:
         if r['valid']:
-            groups[r['meta']['name'].split('_r')[0]].append(r)
+            groups[r['meta']['name'].rsplit('_r',1)[0]].append(r)
     summary = {}
     for name, rows in groups.items():
         summary[name] = dict(repeats=len(rows), fps=distribution([r['metrics']['fps_presented']['weighted_mean'] for r in rows]),

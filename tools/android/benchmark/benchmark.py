@@ -66,7 +66,11 @@ class Device:
         script='for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq /sys/class/devfreq/*/cur_freq /sys/class/thermal/thermal_zone*/temp; do if [ -r "$f" ]; then v=$(cat "$f" 2>/dev/null); printf "%s=%s\\n" "$f" "$v"; fi; done'
         out=self.run('shell',script,check=False).strip()
         thermal=self.run('shell','dumpsys','thermalservice',check=False).strip()
+        values=dict(line.strip().split('=',1) for line in out.splitlines() if '=' in line)
+        cpu={k:v for k,v in values.items() if '/cpufreq/' in k and v}
+        gpu={k:v for k,v in values.items() if '/devfreq/' in k and any(n in k.lower() for n in ('gpu','mali','g3d')) and v}
         return dict(host_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),cpu_gpu_frequencies_temperatures=out or 'unavailable',
+                    cpu_frequency_khz=cpu or 'unavailable',gpu_frequency_hz=gpu or 'unavailable',
                     thermal_service=thermal or 'unavailable',note='Thermal HAL values are cached sensor observations, not necessarily fresh die measurements')
 
 
@@ -104,6 +108,11 @@ def validate(meta,spec,report):
         if c.get(key)!=v:raise RuntimeError(f'Exported configuration mismatch for {key}')
     if abs(c['consistency']-1.5)>1e-5 or abs(c['residual']-.12)>1e-5:raise RuntimeError('Threshold mismatch')
     if spec['profile']=='AdaptiveSelect' and 'effective_profile=6' not in report:raise RuntimeError('Native effective profile not verified')
+    flags=dict(stable_source_clock=spec['clock'],reader_handoff=spec['reader'],hybrid_retirement=spec['hybrid'],experimental_fences=spec['fences'],
+               detector_reduction=True,fused_mobile_refinement=False,invasive_cpu_stage_measurements=False,profiling_enabled=False,auto_load=False)
+    for key,value in flags.items():
+        if f'{key}={str(value).lower()}' not in report:raise RuntimeError('Native configuration mismatch: '+key)
+    if 'features=15' not in report or 'debug=0' not in report:raise RuntimeError('Native feature/debug mismatch')
     if meta['original_configuration_sha256']!=meta['restored_configuration_sha256'] or not meta['configuration_restored']:raise RuntimeError('Original settings were not restored')
 
 

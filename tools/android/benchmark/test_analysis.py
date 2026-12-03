@@ -2,10 +2,20 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from analyze import analyze, lifecycle, percentile, codec_balance
+from analyze import analyze, lifecycle, percentile, codec_balance, report_context
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_text_counter_lifetime_and_decoder_errors(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            (root/'report.txt').write_text('video dec=20 shown=35 errors=1 generated=15\nrequested_profile=6 effective_profile=6 source_size=1920x1080\n')
+            (root/'logcat.txt').write_text('I Couchjet: video dec=30 shown=53 errors=3 generated=23\nE Couchjet: OpenGL error 0x502 while setting up\n')
+            result=report_context(root)
+            self.assertEqual(result['session_max_decoder_errors'],3)
+            self.assertEqual(result['last_video_diagnostic']['dec'],30)
+            self.assertEqual(len(result['error_lines']),1)
+            self.assertIn('effective_profile=6',result['native_configuration_lines'][0])
     def test_warmup_and_partial_intervals_excluded_display_deduplicated(self):
         with tempfile.TemporaryDirectory() as name:
             root=Path(name)
