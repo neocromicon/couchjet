@@ -648,6 +648,7 @@ fn newest(
 /// the sink, which opens the decoder again on the window itself at the IDR this asks for.
 fn give_up(shared: &Shared, why: &str) {
     if !shared.framegen_failed.swap(true, Relaxed) {
+        crate::benchmark::event(0, 0, "generation_failed", 1);
         log(&format!("frame generation off: {why}"));
         shared.need_idr.store(true, Relaxed);
     }

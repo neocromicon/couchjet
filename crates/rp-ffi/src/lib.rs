@@ -116,27 +116,11 @@ pub struct EngineNetCheck {
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum EngineTrigger {
     Off,
-    Feedback {
-        start: f32,
-        strength: f32,
-    },
-    FeedbackZones {
-        strengths: Vec<f32>,
-    },
-    Weapon {
-        start: f32,
-        end: f32,
-        strength: f32,
-    },
-    Vibration {
-        start: f32,
-        amplitude: f32,
-        frequency: f32,
-    },
-    VibrationZones {
-        amplitudes: Vec<f32>,
-        frequency: f32,
-    },
+    Feedback { start: f32, strength: f32 },
+    FeedbackZones { strengths: Vec<f32> },
+    Weapon { start: f32, end: f32, strength: f32 },
+    Vibration { start: f32, amplitude: f32, frequency: f32 },
+    VibrationZones { amplitudes: Vec<f32>, frequency: f32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
@@ -150,15 +134,11 @@ pub enum EngineFailure {
     SignInNeeded,
     /// Over the internet: PSN didn't answer, or answered something unexpected. `detail` names
     /// the step and what PSN said (an HTTP status, say), never an id, token or address.
-    PsnUnavailable {
-        detail: String,
-    },
+    PsnUnavailable { detail: String },
     /// Over the internet: the console answered through PSN, but no direct connection to it
     /// could be made from this network.
     NoPath,
-    Other {
-        message: String,
-    },
+    Other { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
@@ -171,44 +151,23 @@ pub enum EngineEvent {
     FindingPath,
     Connecting,
     /// `hdr`: the console streams HDR (H.265 HDR10).
-    Streaming {
-        width: u32,
-        height: u32,
-        hevc: bool,
-        hdr: bool,
-    },
+    Streaming { width: u32, height: u32, hevc: bool, hdr: bool },
     Reconnecting,
     /// The console asks for its 4-digit login passcode: answer with `submit_passcode`, cancel
     /// with `stop`. `wrong`: the last one was refused. Ends with a failure 3 minutes after
     /// a request with no answer; each request (each wrong passcode) restarts the 3 minutes.
-    PasscodeNeeded {
-        wrong: bool,
-    },
-    Stats {
-        stats: EngineStats,
-    },
+    PasscodeNeeded { wrong: bool },
+    Stats { stats: EngineStats },
     /// The connection verdict, once per stream, about 6 s after its first frame. A reconnect
     /// or picture change measures again; the previous one is stale from `Reconnecting` on.
-    NetCheck {
-        check: EngineNetCheck,
-    },
+    NetCheck { check: EngineNetCheck },
     /// Motor levels 0...1: `low` is the large motor, `high` the small one.
-    Rumble {
-        low: f32,
-        high: f32,
-    },
-    Triggers {
-        left: EngineTrigger,
-        right: EngineTrigger,
-    },
+    Rumble { low: f32, high: f32 },
+    Triggers { left: EngineTrigger, right: EngineTrigger },
     /// Once a second: plain log lines (network, decoder, game audio) for the app's own log.
-    Diagnostics {
-        lines: Vec<String>,
-    },
+    Diagnostics { lines: Vec<String> },
     /// Always the last event.
-    Ended {
-        failure: Option<EngineFailure>,
-    },
+    Ended { failure: Option<EngineFailure> },
 }
 
 /// Implemented by the app. Called from one engine thread; must return quickly.
@@ -301,9 +260,7 @@ impl Slot {
 
     /// For calls that only make sense on a session that exists.
     fn running(&self) -> Result<&core::Session, FfiError> {
-        self.get().ok_or_else(|| FfiError::Refused {
-            message: "the session has not started yet".into(),
-        })
+        self.get().ok_or_else(|| FfiError::Refused { message: "the session has not started yet".into() })
     }
 
     fn set(&self, session: core::Session) {
@@ -357,11 +314,7 @@ impl EngineStream {
     /// from `NativeWindow.fromSurface`, whose reference `start` takes over once it runs, also when it
     /// fails.
     #[uniffi::constructor]
-    pub fn start(
-        config: EngineConfig,
-        events: Arc<dyn EngineEvents>,
-        video_layer: u64,
-    ) -> Result<Arc<Self>, FfiError> {
+    pub fn start(config: EngineConfig, events: Arc<dyn EngineEvents>, video_layer: u64) -> Result<Arc<Self>, FfiError> {
         // First, so that on Android the window reference is always taken over, even when a
         // later step fails.
         let video = video_sink(video_layer)?;
@@ -369,18 +322,8 @@ impl EngineStream {
         let mic = mic_encoder(config.microphone)?;
         let last_frame = video.last_frame();
         let slot = Arc::new(Slot::default());
-        slot.set(core::Session::start_with(
-            cfg,
-            Arc::new(Bridge(events.clone())),
-            video,
-            tuning(events),
-        ));
-        Ok(Arc::new(Self {
-            slot,
-            mic: Mutex::new(mic),
-            pad: Mutex::default(),
-            last_frame,
-        }))
+        slot.set(core::Session::start_with(cfg, Arc::new(Bridge(events.clone())), video, tuning(events)));
+        Ok(Arc::new(Self { slot, mic: Mutex::new(mic), pad: Mutex::default(), last_frame }))
     }
 
     /// As `start`, for a console reached over the internet through PSN (experimental: see
@@ -407,11 +350,7 @@ impl EngineStream {
             high_quality: config.high_quality,
         };
         // The address comes from the hole punch; this one only checks the rest.
-        picture.config(
-            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            [0; 16],
-            [0; 16],
-        )?;
+        picture.config(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), [0; 16], [0; 16])?;
         let mic = mic_encoder(config.microphone)?;
         let last_frame = video.last_frame();
         let slot = Arc::new(Slot::default());
@@ -421,43 +360,22 @@ impl EngineStream {
             .spawn(move || {
                 events.on_event(EngineEvent::AskingPsn);
                 let finding = events.clone();
-                match remote::link(&config.console_id, &filled.stop, &|| {
-                    finding.on_event(EngineEvent::FindingPath)
-                }) {
+                match remote::link(&config.console_id, &filled.stop, &|| finding.on_event(EngineEvent::FindingPath)) {
                     // The keys are the console's to hand out in the session.
-                    Ok(link) if !filled.stop.load(Ordering::SeqCst) => {
-                        match picture.config(IpAddr::V4(*link.peer.ip()), [0; 16], [0; 16]) {
-                            Ok(cfg) => {
-                                filled.set(core::Session::start_remote(
-                                    cfg,
-                                    link,
-                                    Arc::new(Bridge(events.clone())),
-                                    video,
-                                    tuning(events),
-                                ));
-                            }
-                            // Checked before the thread started, so not expected; `Ended` is owed all the same.
-                            Err(e) => events.on_event(EngineEvent::Ended {
-                                failure: Some(EngineFailure::Other {
-                                    message: e.to_string(),
-                                }),
-                            }),
+                    Ok(link) if !filled.stop.load(Ordering::SeqCst) => match picture.config(IpAddr::V4(*link.peer.ip()), [0; 16], [0; 16]) {
+                        Ok(cfg) => {
+                            filled.set(core::Session::start_remote(cfg, link, Arc::new(Bridge(events.clone())), video, tuning(events)));
                         }
-                    }
+                        // Checked before the thread started, so not expected; `Ended` is owed all the same.
+                        Err(e) => events.on_event(EngineEvent::Ended { failure: Some(EngineFailure::Other { message: e.to_string() }) }),
+                    },
                     // Stopped: dropping the link leaves the PSN session.
                     Ok(_) | Err(None) => events.on_event(EngineEvent::Ended { failure: None }),
                     Err(failure) => events.on_event(EngineEvent::Ended { failure }),
                 }
             })
-            .map_err(|e| FfiError::Refused {
-                message: format!("spawn: {e}"),
-            })?;
-        Ok(Arc::new(Self {
-            slot,
-            mic: Mutex::new(mic),
-            pad: Mutex::default(),
-            last_frame,
-        }))
+            .map_err(|e| FfiError::Refused { message: format!("spawn: {e}") })?;
+        Ok(Arc::new(Self { slot, mic: Mutex::new(mic), pad: Mutex::default(), last_frame }))
     }
 
     /// 48 kHz mono float samples, any count. Ignored when the mic is off for this session.
@@ -470,10 +388,7 @@ impl EngineStream {
     }
 
     pub fn set_mic_muted(&self, muted: bool) {
-        if muted
-            && let Ok(mut mic) = self.mic.lock()
-            && let Some(enc) = mic.as_mut()
-        {
+        if muted && let Ok(mut mic) = self.mic.lock() && let Some(enc) = mic.as_mut() {
             let _ = enc.reset();
         }
         self.slot.apply(move |s| s.set_mic_muted(muted));
@@ -513,13 +428,10 @@ impl EngineStream {
 
     pub fn set_controller(&self, input: EngineController) {
         // No session yet (PSN is still finding the console): nothing takes input.
-        let Some(session) = self.slot.get() else {
-            return;
-        };
+        let Some(session) = self.slot.get() else { return };
         let mut state = core_controller(&input);
         let mut pad = self.pad.lock().unwrap_or_else(|e| e.into_inner());
-        pad.touchpad
-            .apply(&input.touches, session.console(), &mut state);
+        pad.touchpad.apply(&input.touches, session.console(), &mut state);
         // Without motion from the app the pose stays idle, like gyro and accel.
         if input.gyro.len() == 3 && input.accel.len() == 3 {
             let now_us = pad.started.elapsed().as_micros() as u64;
@@ -536,40 +448,22 @@ impl EngineStream {
     /// then (after the console's refusal window, 10-14 s) `Streaming` at what the console gave.
     /// Audio, mic and events carry on; a passcode request is asked. `Refused` once the session
     /// has ended or for a height other than 540/720/1080/1440/2160. Never blocks.
-    pub fn change_picture(
-        &self,
-        height: u32,
-        high_quality: bool,
-        hdr: bool,
-    ) -> Result<(), FfiError> {
+    pub fn change_picture(&self, height: u32, high_quality: bool, hdr: bool) -> Result<(), FfiError> {
         self.slot
             .running()?
-            .change_picture(core::Picture {
-                height,
-                high_quality,
-                hdr,
-            })
-            .map_err(|e| FfiError::Refused {
-                message: failure_message(&e),
-            })
+            .change_picture(core::Picture { height, high_quality, hdr })
+            .map_err(|e| FfiError::Refused { message: failure_message(&e) })
     }
 
     /// Puts the console in rest mode; `Ended` follows on success.
     pub fn rest(&self) -> Result<(), FfiError> {
-        self.slot.running()?.rest().map_err(|e| FfiError::Refused {
-            message: failure_message(&e),
-        })
+        self.slot.running()?.rest().map_err(|e| FfiError::Refused { message: failure_message(&e) })
     }
 
     /// Answers `PasscodeNeeded`: exactly 4 digits 0-9. `Refused` when the console is not
     /// asking or the input is not 4 digits; the message never contains the input. Never blocks.
     pub fn submit_passcode(&self, passcode: String) -> Result<(), FfiError> {
-        self.slot
-            .running()?
-            .submit_passcode(&passcode)
-            .map_err(|e| FfiError::Refused {
-                message: failure_message(&e),
-            })
+        self.slot.running()?.submit_passcode(&passcode).map_err(|e| FfiError::Refused { message: failure_message(&e) })
     }
 
     /// The newest decoded picture as an SDR sRGB JPEG (longest side at most 1920 px, HDR
@@ -598,20 +492,14 @@ fn mic_encoder(on: bool) -> Result<Option<rp_mic::MicEncoder>, FfiError> {
     if !on {
         return Ok(None);
     }
-    rp_mic::MicEncoder::new(false)
-        .map(Some)
-        .map_err(|e| FfiError::InvalidConfig {
-            message: format!("microphone encoder: {e}"),
-        })
+    rp_mic::MicEncoder::new(false).map(Some).map_err(|e| FfiError::InvalidConfig { message: format!("microphone encoder: {e}") })
 }
 
 /// The 1 Hz report goes to the app as log lines.
 fn tuning(events: Arc<dyn EngineEvents>) -> core::Tuning {
     core::Tuning {
         report: Some(Box::new(move |r: &core::Report| {
-            events.on_event(EngineEvent::Diagnostics {
-                lines: diagnostics(r),
-            });
+            events.on_event(EngineEvent::Diagnostics { lines: diagnostics(r) });
         })),
         ..core::Tuning::default()
     }
@@ -628,9 +516,7 @@ fn video_sink(layer: u64) -> Result<Box<dyn core::VideoSink + Send>, FfiError> {
     // call (`start` documents it); the sink retains its own reference.
     unsafe { VtMetalSink::with_layer(layer as usize as *mut std::ffi::c_void) }
         .map(|s| Box::new(s) as Box<dyn core::VideoSink + Send>)
-        .map_err(|e| FfiError::InvalidConfig {
-            message: format!("video layer: {e}"),
-        })
+        .map_err(|e| FfiError::InvalidConfig { message: format!("video layer: {e}") })
 }
 
 /// Picture in Picture on iPad: from now on every stream also hands its frames to the
@@ -661,18 +547,14 @@ fn video_sink(layer: u64) -> Result<Box<dyn core::VideoSink + Send>, FfiError> {
     }
     // SAFETY: the app passes a window reference from `fromSurface` and hands it over here.
     let mut sink = unsafe { McSink::with_window(layer as usize as *mut std::ffi::c_void) }
-        .map_err(|e| FfiError::InvalidConfig {
-            message: format!("video surface: {e}"),
-        })?;
+        .map_err(|e| FfiError::InvalidConfig { message: format!("video surface: {e}") })?;
     sink.set_frame_generation(jni::SMOOTHER_MOTION.load(std::sync::atomic::Ordering::Relaxed));
     Ok(Box::new(sink))
 }
 
 #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
 fn video_sink(_layer: u64) -> Result<Box<dyn core::VideoSink + Send>, FfiError> {
-    Err(FfiError::InvalidConfig {
-        message: "video decode is only built for Apple platforms and Android".into(),
-    })
+    Err(FfiError::InvalidConfig { message: "video decode is only built for Apple platforms and Android".into() })
 }
 
 /// The Android surface side channel, outside UniFFI (as the `CAMetalLayer` address is on Apple):
@@ -689,28 +571,8 @@ mod jni {
     pub static SMOOTHER_MOTION: AtomicBool = AtomicBool::new(false);
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationProfiling(
-        _env: *mut c_void,
-        _this: *mut c_void,
-        on: u8,
-    ) {
-        rp_media::frame_quality::set_profiling(on != 0);
-    }
-    #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationReport(
-        env: *mut jni_sys::JNIEnv,
-        _this: *mut c_void,
-    ) -> jni_sys::jstring {
-        let text = std::ffi::CString::new(rp_media::frame_quality::report()).unwrap_or_default();
-        unsafe { ((**env).NewStringUTF.unwrap())(env, text.as_ptr()) }
-    }
-    #[unsafe(no_mangle)]
-    pub extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationAutoLoad(
-        _env: *mut c_void,
-        _this: *mut c_void,
-        on: u8,
-    ) {
-        rp_media::frame_quality::set_auto_load(on != 0);
+    pub extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationProfiling(_env:*mut c_void,_this:*mut c_void,on:u8) {
+        rp_media::frame_quality::set_profiling(on!=0);
     }
     #[unsafe(no_mangle)]
     pub unsafe extern "system" fn Java_dev_couchjet_android_NativeWindow_benchmarkData(
@@ -750,26 +612,13 @@ mod jni {
         u8::from(rp_media::benchmark::failed())
     }
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationResearch(
-        _env: *mut c_void,
-        _this: *mut c_void,
-        clock: u8,
-        handoff: u8,
-        hybrid: u8,
-    ) {
-        rp_media::frame_quality::set_research(clock != 0, handoff != 0, hybrid != 0);
+    pub unsafe extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationReport(env:*mut jni_sys::JNIEnv,_this:*mut c_void)->jni_sys::jstring {
+        let text=std::ffi::CString::new(rp_media::frame_quality::report()).unwrap_or_default();
+        unsafe { ((**env).NewStringUTF.unwrap())(env,text.as_ptr()) }
     }
-    #[unsafe(no_mangle)]
-    pub extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationPipeline(
-        _env: *mut c_void,
-        _this: *mut c_void,
-        fences: u8,
-        reduce: u8,
-        invasive: u8,
-        fuse: u8,
-    ) {
-        rp_media::frame_quality::set_pipeline(fences != 0, reduce != 0, invasive != 0, fuse != 0);
-    }
+    #[unsafe(no_mangle)] pub extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationAutoLoad(_env:*mut c_void,_this:*mut c_void,on:u8){rp_media::frame_quality::set_auto_load(on!=0);}
+    #[unsafe(no_mangle)] pub extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationResearch(_env:*mut c_void,_this:*mut c_void,clock:u8,handoff:u8,hybrid:u8){rp_media::frame_quality::set_research(clock!=0,handoff!=0,hybrid!=0);}
+    #[unsafe(no_mangle)] pub extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationPipeline(_env:*mut c_void,_this:*mut c_void,fences:u8,reduce:u8,invasive:u8,fuse:u8){rp_media::frame_quality::set_pipeline(fences!=0,reduce!=0,invasive!=0,fuse!=0);}
     /// Android-only quality settings; independent of the shared UniFFI schema.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationQuality(
@@ -824,9 +673,7 @@ mod jni {
             // `ndk-context` requires.
             unsafe {
                 let f = &**env;
-                let (Some(get_vm), Some(new_global)) = (f.GetJavaVM, f.NewGlobalRef) else {
-                    return;
-                };
+                let (Some(get_vm), Some(new_global)) = (f.GetJavaVM, f.NewGlobalRef) else { return };
                 let mut vm: *mut jni_sys::JavaVM = std::ptr::null_mut();
                 if get_vm(env, &mut vm) != jni_sys::JNI_OK || vm.is_null() {
                     return;
@@ -884,42 +731,18 @@ fn diagnostics(r: &core::Report) -> Vec<String> {
     vec![
         format!(
             "engine frames={} fec={} corrupt={} lost={} recv={} kbytes={} late={} pool={} gated={} idr={}{}",
-            n.frames,
-            n.fec,
-            n.corrupt,
-            n.lost,
-            n.received,
-            n.av_bytes / 1000,
-            r.dropped_late,
-            r.dropped_pool,
-            r.dropped_gated,
-            r.idr_requests,
+            n.frames, n.fec, n.corrupt, n.lost, n.received, n.av_bytes / 1000,
+            r.dropped_late, r.dropped_pool, r.dropped_gated, r.idr_requests,
             if r.last { " last" } else { "" },
         ),
         format!(
             "video dec={} shown={} dropped={} no_drawable={} superseded={} hidden={} errors={} probes={} recov={} {} claim_shown_max_us={} claim_shown_p50_us={} claim_shown_p90_us={} skip_settling={} gen_skip={} handover={} claim_shown_p10_us={} replaced={} left_out={} generated={} on_glass={} glass_unreported={}",
-            v.frames_decoded,
-            v.frames_presented,
-            v.frames_dropped,
-            v.dropped_no_drawable,
-            v.dropped_superseded,
-            v.skipped_hidden,
-            v.decode_errors,
-            v.layer_probes,
-            v.layer_recoveries,
-            v.skips.log_fields(),
-            v.max_claim_to_shown_us,
-            v.claim_shown_p50_us,
-            v.claim_shown_p90_us,
-            v.skips.get(rp_media::skip::Skip::Settling),
-            v.framegen_uncounted,
-            v.dropped_handover,
-            v.claim_shown_p10_us,
-            v.replaced_held,
-            v.framegen_left_out,
-            v.frames_generated,
-            v.frames_on_glass,
-            v.frames_glass_unreported,
+            v.frames_decoded, v.frames_presented, v.frames_dropped, v.dropped_no_drawable,
+            v.dropped_superseded, v.skipped_hidden, v.decode_errors, v.layer_probes, v.layer_recoveries,
+            v.skips.log_fields(), v.max_claim_to_shown_us, v.claim_shown_p50_us, v.claim_shown_p90_us,
+            v.skips.get(rp_media::skip::Skip::Settling), v.framegen_uncounted, v.dropped_handover,
+            v.claim_shown_p10_us, v.replaced_held, v.framegen_left_out, v.frames_generated,
+            v.frames_on_glass, v.frames_glass_unreported,
         ),
         r.audio.to_string(),
     ]
@@ -939,22 +762,12 @@ fn convert(event: core::SessionEvent) -> EngineEvent {
     match event {
         E::Waking => EngineEvent::Waking,
         E::Connecting => EngineEvent::Connecting,
-        E::Streaming {
-            width,
-            height,
-            codec,
-            hdr,
-        } => EngineEvent::Streaming {
-            width,
-            height,
-            hevc: codec == core::Codec::H265,
-            hdr,
-        },
+        E::Streaming { width, height, codec, hdr } => {
+            EngineEvent::Streaming { width, height, hevc: codec == core::Codec::H265, hdr }
+        }
         E::Reconnecting => EngineEvent::Reconnecting,
         E::PasscodeNeeded { wrong } => EngineEvent::PasscodeNeeded { wrong },
-        E::NetCheck(c) => EngineEvent::NetCheck {
-            check: net_check(&c),
-        },
+        E::NetCheck(c) => EngineEvent::NetCheck { check: net_check(&c) },
         E::Stats(s) => EngineEvent::Stats {
             stats: EngineStats {
                 rtt_ms: s.rtt_ms,
@@ -974,13 +787,8 @@ fn convert(event: core::SessionEvent) -> EngineEvent {
             let (low, high) = r.levels();
             EngineEvent::Rumble { low, high }
         }
-        E::Triggers(t) => EngineEvent::Triggers {
-            left: trigger(&t.left),
-            right: trigger(&t.right),
-        },
-        E::Ended { error } => EngineEvent::Ended {
-            failure: error.map(failure),
-        },
+        E::Triggers(t) => EngineEvent::Triggers { left: trigger(&t.left), right: trigger(&t.right) },
+        E::Ended { error } => EngineEvent::Ended { failure: error.map(failure) },
     }
 }
 
@@ -989,34 +797,12 @@ fn trigger(raw: &RawTrigger) -> EngineTrigger {
     match raw.decode() {
         T::Off => EngineTrigger::Off,
         T::Feedback { start, strength } => EngineTrigger::Feedback { start, strength },
-        T::FeedbackZones(z) => EngineTrigger::FeedbackZones {
-            strengths: z.to_vec(),
-        },
-        T::Weapon {
-            start,
-            end,
-            strength,
-        } => EngineTrigger::Weapon {
-            start,
-            end,
-            strength,
-        },
-        T::Vibration {
-            start,
-            amplitude,
-            frequency,
-        } => EngineTrigger::Vibration {
-            start,
-            amplitude,
-            frequency,
-        },
-        T::VibrationZones {
-            amplitudes,
-            frequency,
-        } => EngineTrigger::VibrationZones {
-            amplitudes: amplitudes.to_vec(),
-            frequency,
-        },
+        T::FeedbackZones(z) => EngineTrigger::FeedbackZones { strengths: z.to_vec() },
+        T::Weapon { start, end, strength } => EngineTrigger::Weapon { start, end, strength },
+        T::Vibration { start, amplitude, frequency } => EngineTrigger::Vibration { start, amplitude, frequency },
+        T::VibrationZones { amplitudes, frequency } => {
+            EngineTrigger::VibrationZones { amplitudes: amplitudes.to_vec(), frequency }
+        }
     }
 }
 
@@ -1040,27 +826,16 @@ fn failure_message(e: &core::SessionError) -> String {
 }
 
 fn key(name: &str, v: &[u8]) -> Result<[u8; 16], FfiError> {
-    v.try_into().map_err(|_| FfiError::InvalidConfig {
-        message: format!("{name} must be 16 bytes, got {}", v.len()),
-    })
+    v.try_into().map_err(|_| FfiError::InvalidConfig { message: format!("{name} must be 16 bytes, got {}", v.len()) })
 }
 
 fn core_config(c: &EngineConfig) -> Result<core::SessionConfig, FfiError> {
-    let host: IpAddr = c.host.parse().map_err(|_| FfiError::InvalidConfig {
-        message: format!("not an IP address: {}", c.host),
-    })?;
-    let picture = Picture {
-        height: c.height,
-        fps: c.fps,
-        hdr: c.hdr,
-        microphone: c.microphone,
-        high_quality: c.high_quality,
-    };
-    picture.config(
-        host,
-        key("regist_key", &c.regist_key)?,
-        key("rp_key", &c.rp_key)?,
-    )
+    let host: IpAddr = c
+        .host
+        .parse()
+        .map_err(|_| FfiError::InvalidConfig { message: format!("not an IP address: {}", c.host) })?;
+    let picture = Picture { height: c.height, fps: c.fps, hdr: c.hdr, microphone: c.microphone, high_quality: c.high_quality };
+    picture.config(host, key("regist_key", &c.regist_key)?, key("rp_key", &c.rp_key)?)
 }
 
 /// What both ways to a console ask for alike.
@@ -1074,16 +849,9 @@ struct Picture {
 }
 
 impl Picture {
-    fn config(
-        self,
-        host: IpAddr,
-        regist_key: [u8; 16],
-        rp_key: [u8; 16],
-    ) -> Result<core::SessionConfig, FfiError> {
+    fn config(self, host: IpAddr, regist_key: [u8; 16], rp_key: [u8; 16]) -> Result<core::SessionConfig, FfiError> {
         if !matches!(self.height, 540 | 720 | 1080 | 1440) {
-            return Err(FfiError::InvalidConfig {
-                message: format!("unsupported height {}", self.height),
-            });
+            return Err(FfiError::InvalidConfig { message: format!("unsupported height {}", self.height) });
         }
         Ok(core::SessionConfig {
             host,
@@ -1130,11 +898,7 @@ struct PadTrack {
 
 impl Default for PadTrack {
     fn default() -> Self {
-        Self {
-            touchpad: Touchpad::default(),
-            orientation: Default::default(),
-            started: std::time::Instant::now(),
-        }
+        Self { touchpad: Touchpad::default(), orientation: Default::default(), started: std::time::Instant::now() }
     }
 }
 
@@ -1146,24 +910,13 @@ struct Touchpad {
 }
 
 impl Touchpad {
-    fn apply(
-        &mut self,
-        touches: &[EngineTouch],
-        console: Console,
-        out: &mut core::ControllerState,
-    ) {
+    fn apply(&mut self, touches: &[EngineTouch], console: Console, out: &mut core::ControllerState) {
         let (max_x, max_y) = touch_max(console);
         for (slot, id) in self.ids.iter_mut().enumerate() {
-            let now = touches
-                .iter()
-                .find(|t| usize::from(t.slot) == slot)
-                .map(|t| {
-                    // NaN becomes 0 in the casts.
-                    (
-                        (t.x.clamp(0.0, 1.0) * max_x).round() as u16,
-                        (t.y.clamp(0.0, 1.0) * max_y).round() as u16,
-                    )
-                });
+            let now = touches.iter().find(|t| usize::from(t.slot) == slot).map(|t| {
+                // NaN becomes 0 in the casts.
+                ((t.x.clamp(0.0, 1.0) * max_x).round() as u16, (t.y.clamp(0.0, 1.0) * max_y).round() as u16)
+            });
             match (*id, now) {
                 (None, Some((x, y))) => *id = self.state.start_touch(x, y),
                 (Some(i), Some((x, y))) => self.state.set_touch_pos(i, x, y),
@@ -1224,23 +977,11 @@ mod tests {
     fn rejects_bad_config() {
         let rec = Arc::new(Recorder::default());
         for bad in [
-            EngineConfig {
-                host: "nope".into(),
-                ..config()
-            },
-            EngineConfig {
-                rp_key: vec![0; 15],
-                ..config()
-            },
-            EngineConfig {
-                height: 900,
-                ..config()
-            },
+            EngineConfig { host: "nope".into(), ..config() },
+            EngineConfig { rp_key: vec![0; 15], ..config() },
+            EngineConfig { height: 900, ..config() },
         ] {
-            assert!(matches!(
-                EngineStream::start(bad, rec.clone(), 0),
-                Err(FfiError::InvalidConfig { .. })
-            ));
+            assert!(matches!(EngineStream::start(bad, rec.clone(), 0), Err(FfiError::InvalidConfig { .. })));
         }
     }
 
@@ -1256,10 +997,7 @@ mod tests {
         s.stop();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while std::time::Instant::now() < deadline {
-            if matches!(
-                rec.0.lock().unwrap().last(),
-                Some(EngineEvent::Ended { .. })
-            ) {
+            if matches!(rec.0.lock().unwrap().last(), Some(EngineEvent::Ended { .. })) {
                 // Still callable once the decoder is gone; no frame was ever decoded.
                 assert!(s.last_frame_jpeg().is_none());
                 return;
@@ -1287,24 +1025,13 @@ mod tests {
 
         let rec = Arc::new(Recorder::default());
         let cfg = core_config(&config()).unwrap();
-        slot.set(core::Session::start(
-            cfg,
-            Arc::new(Bridge(rec.clone())),
-            video_sink(0).unwrap(),
-        ));
+        slot.set(core::Session::start(cfg, Arc::new(Bridge(rec.clone())), video_sink(0).unwrap()));
 
         assert_eq!(*seen.lock().unwrap(), [1, 2]);
         // 192.0.2.1 never answers: only the stop can have ended it.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while !matches!(
-            rec.0.lock().unwrap().last(),
-            Some(EngineEvent::Ended { .. })
-        ) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no Ended: {:?}",
-                rec.0.lock().unwrap()
-            );
+        while !matches!(rec.0.lock().unwrap().last(), Some(EngineEvent::Ended { .. })) {
+            assert!(std::time::Instant::now() < deadline, "no Ended: {:?}", rec.0.lock().unwrap());
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
@@ -1321,28 +1048,14 @@ mod tests {
             jitter_ms: 2.0,
             link: core::Link::WiFi,
         };
-        let EngineEvent::NetCheck { check } = convert(core::SessionEvent::NetCheck(c)) else {
-            panic!("not a verdict")
-        };
-        assert_eq!(
-            (check.grade, check.fix, check.advice.as_str()),
-            (EngineGrade::Poor, EngineFix::WifiBusy, "Wi-Fi is busy")
-        );
+        let EngineEvent::NetCheck { check } = convert(core::SessionEvent::NetCheck(c)) else { panic!("not a verdict") };
+        assert_eq!((check.grade, check.fix, check.advice.as_str()), (EngineGrade::Poor, EngineFix::WifiBusy, "Wi-Fi is busy"));
     }
 
     #[test]
     fn converts_feedback() {
-        let r = convert(core::SessionEvent::Rumble(feedback::Rumble {
-            left: 255,
-            right: 0,
-        }));
-        assert_eq!(
-            r,
-            EngineEvent::Rumble {
-                low: 1.0,
-                high: 0.0
-            }
-        );
+        let r = convert(core::SessionEvent::Rumble(feedback::Rumble { left: 255, right: 0 }));
+        assert_eq!(r, EngineEvent::Rumble { low: 1.0, high: 0.0 });
 
         let mut payload = [0u8; 25];
         payload[1] = 0x25; // weapon, zones 2..6, strength 8
@@ -1353,11 +1066,7 @@ mod tests {
         assert_eq!(
             convert(core::SessionEvent::Triggers(t)),
             EngineEvent::Triggers {
-                left: EngineTrigger::Weapon {
-                    start: 2.0 / 9.0,
-                    end: 6.0 / 9.0,
-                    strength: 1.0
-                },
+                left: EngineTrigger::Weapon { start: 2.0 / 9.0, end: 6.0 / 9.0, strength: 1.0 },
                 right: EngineTrigger::Off,
             }
         );
@@ -1365,32 +1074,14 @@ mod tests {
 
     #[test]
     fn streaming_carries_hdr() {
-        let e = convert(core::SessionEvent::Streaming {
-            width: 3840,
-            height: 2160,
-            codec: core::Codec::H265,
-            hdr: true,
-        });
-        assert_eq!(
-            e,
-            EngineEvent::Streaming {
-                width: 3840,
-                height: 2160,
-                hevc: true,
-                hdr: true
-            }
-        );
+        let e = convert(core::SessionEvent::Streaming { width: 3840, height: 2160, codec: core::Codec::H265, hdr: true });
+        assert_eq!(e, EngineEvent::Streaming { width: 3840, height: 2160, hevc: true, hdr: true });
     }
 
     #[test]
     fn zones_become_ten_entry_lists() {
-        let raw = RawTrigger {
-            mode: 0x21,
-            params: [0x24, 0, 0x07, 0x0e, 0, 0, 0, 0, 0, 0],
-        };
-        let EngineTrigger::FeedbackZones { strengths } = trigger(&raw) else {
-            panic!("expected zones")
-        };
+        let raw = RawTrigger { mode: 0x21, params: [0x24, 0, 0x07, 0x0e, 0, 0, 0, 0, 0, 0] };
+        let EngineTrigger::FeedbackZones { strengths } = trigger(&raw) else { panic!("expected zones") };
         assert_eq!(strengths.len(), 10);
     }
 
@@ -1423,29 +1114,14 @@ mod tests {
 
     #[test]
     fn debug_hides_the_console_id() {
-        let cfg = EngineRemoteConfig {
-            console_id: "00aa11bb".into(),
-            height: 1080,
-            fps: 60,
-            hdr: false,
-            microphone: false,
-            high_quality: false,
-        };
+        let cfg = EngineRemoteConfig { console_id: "00aa11bb".into(), height: 1080, fps: 60, hdr: false, microphone: false, high_quality: false };
         let text = format!("{cfg:?}");
-        assert!(
-            text.contains("<redacted>") && !text.contains("00aa11bb"),
-            "{text}"
-        );
+        assert!(text.contains("<redacted>") && !text.contains("00aa11bb"), "{text}");
     }
 
     #[test]
     fn controller_keeps_idle_motion_when_missing() {
-        let state = core_controller(&EngineController {
-            buttons: 1,
-            left_y: 32767,
-            right_y: -32768,
-            ..Default::default()
-        });
+        let state = core_controller(&EngineController { buttons: 1, left_y: 32767, right_y: -32768, ..Default::default() });
         assert_eq!(state.buttons, 1);
         assert_eq!((state.left_y, state.right_y), (-32767, 32767));
         assert_eq!(state.accel, [0.0, 1.0, 0.0]);
@@ -1465,11 +1141,7 @@ mod tests {
         assert!(first.active);
         assert_eq!((first.x, first.y), (960, 0));
 
-        pad.apply(
-            &[touch(0, 1.0, 1.0), touch(1, 0.0, 0.5)],
-            Console::Ps4,
-            &mut out,
-        );
+        pad.apply(&[touch(0, 1.0, 1.0), touch(1, 0.0, 0.5)], Console::Ps4, &mut out);
         assert_eq!(out.touches[0].id, first.id);
         assert_eq!((out.touches[0].x, out.touches[0].y), (1920, 942));
         assert!(out.touches[1].active);
@@ -1480,11 +1152,7 @@ mod tests {
         assert!(out.touches[1].active);
 
         // A new touch is a new finger to the console.
-        pad.apply(
-            &[touch(0, 0.2, 0.2), touch(1, 0.0, 0.5)],
-            Console::Ps4,
-            &mut out,
-        );
+        pad.apply(&[touch(0, 0.2, 0.2), touch(1, 0.0, 0.5)], Console::Ps4, &mut out);
         assert!(out.touches[0].active);
         assert_ne!(out.touches[0].id, first.id);
     }
@@ -1493,16 +1161,9 @@ mod tests {
     fn out_of_range_touch_positions_clamp_to_the_pad() {
         let mut pad = Touchpad::default();
         let mut out = core::ControllerState::idle();
-        pad.apply(
-            &[touch(0, -3.0, f32::NAN), touch(7, 0.5, 0.5)],
-            Console::Ps5,
-            &mut out,
-        );
+        pad.apply(&[touch(0, -3.0, f32::NAN), touch(7, 0.5, 0.5)], Console::Ps5, &mut out);
         assert_eq!((out.touches[0].x, out.touches[0].y), (0, 0));
-        assert!(
-            !out.touches[1].active,
-            "slots past the second finger are ignored"
-        );
+        assert!(!out.touches[1].active, "slots past the second finger are ignored");
     }
 
     #[test]

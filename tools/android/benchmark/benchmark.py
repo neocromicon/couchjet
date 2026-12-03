@@ -5,6 +5,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -63,10 +64,13 @@ class Device:
         # A few read-only sysfs reads every 15 seconds; inaccessible nodes are explicit.
         script='for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq /sys/class/devfreq/*/cur_freq /sys/class/thermal/thermal_zone*/temp; do if [ -r "$f" ]; then v=$(cat "$f" 2>/dev/null); printf "%s=%s\\n" "$f" "$v"; fi; done'
         out=self.run('shell',script,check=False).strip()
-        return dict(host_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),cpu_gpu_frequencies_temperatures=out or 'unavailable')
+        thermal=self.run('shell','dumpsys','thermalservice',check=False).strip()
+        return dict(host_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),cpu_gpu_frequencies_temperatures=out or 'unavailable',
+                    thermal_service=thermal or 'unavailable',note='Thermal HAL values are cached sensor observations, not necessarily fresh die measurements')
 
 
 def validate(meta,spec,report):
+    if not meta.get('stream_ended'):raise RuntimeError('Final stream end not confirmed')
     c=meta['configuration']
     expected=dict(profile=spec['profile'],profile_id=6 if spec['profile']=='AdaptiveSelect' else c['profile_id'],height=1080,fps_requested=30,quality='Sharp',hdr=False,smoother=True,features=15,debug='Off',detector=True,fusion=False,auto_load=False,profiling=False,invasive=False)
     expected.update({k:spec[k] for k in ('reader','clock','fences','hybrid')})
@@ -77,11 +81,21 @@ def validate(meta,spec,report):
     if meta['original_configuration_sha256']!=meta['restored_configuration_sha256'] or not meta['configuration_restored']:raise RuntimeError('Original settings were not restored')
 
 
+def validate_requested(state,spec):
+    c=state.get('configuration')
+    if not c:raise RuntimeError('Build does not expose requested benchmark configuration')
+    for key in ('profile','reader','clock','fences','hybrid'):
+        if c.get(key)!=spec[key]:raise RuntimeError('Preflight configuration mismatch: '+key)
+    if c['height']!=1080 or c['fps_requested']!=30 or c['quality']!='Sharp' or c['hdr'] or not c['smoother']:
+        raise RuntimeError('Preflight picture settings mismatch')
+
+
 def run_one(d,root,spec):
     result=d.rpc('start',spec);run_id=result['run_id'];folder=root/run_id;folder.mkdir()
     write_json(folder/'requested.json',spec)
     began=time.monotonic();last_heartbeat=0;last_tel=0;previewed=False;host_tel=[];last_phase=None
     try:
+        validate_requested(result,spec)
         while time.monotonic()-began < spec['warm_seconds']+spec['seconds']+200:
             now=time.monotonic()
             if now-last_heartbeat>=4:
@@ -116,7 +130,7 @@ def run_one(d,root,spec):
     except BaseException:
         try:
             d.rpc('abort')
-            for _ in range(12):
+            for _ in range(20):
                 state=d.rpc('status')
                 if state['finished']:
                     d.download(run_id,folder);break
@@ -144,7 +158,7 @@ def main():
         q.add_argument('--scene-ready',action='store_true',required=True,help='Exclusive PS5 game scene confirmed by user')
         q.add_argument('--case',choices=CASES,default='ref');q.add_argument('--profile',default='AdaptiveSelect')
         q.add_argument('--warm',type=int,default=30);q.add_argument('--seconds',type=int,default=60)
-        q.add_argument('--stick-x',type=float,default=.5);q.add_argument('--repeats',type=int,default=3)
+        q.add_argument('--stick-x',type=float,default=.5);q.add_argument('--repeats',type=int,default=3 if command=='matrix' else 1)
         q.add_argument('--cooldown',type=int,default=16)
         for key in ('reader','clock','fences','hybrid'):q.add_argument('--'+key,action=argparse.BooleanOptionalAction,default=None)
     q=sub.add_parser('approve');q.add_argument('--output',type=Path,required=True);q.add_argument('--run-id',required=True)
@@ -160,10 +174,19 @@ def main():
     if a.command in ('status','restore','abort'):
         print(json.dumps(d.rpc(a.command),indent=2));return
     if a.command=='install':
+        def installed():
+            text=d.run('shell','dumpsys','package',PACKAGE)
+            return dict(version_code=int(re.search(r'versionCode=(\d+)',text)[1]),uid=int(re.search(r'userId=(\d+)',text)[1]))
+        before=installed()
         apk=Path(a.apk)
         if hashlib.sha256(apk.read_bytes()).hexdigest().lower()!=a.sha256.lower():raise RuntimeError('APK SHA-256 mismatch')
         # Android verifies installed-package certificate continuity and monotonic version.
-        print(d.run('install','-r',str(apk.resolve()),timeout=180));return
+        result=d.run('install','-r',str(apk.resolve()),timeout=180)
+        if 'Success' not in result:raise RuntimeError('APK update failed')
+        after=installed()
+        if after['version_code']<=before['version_code'] or after['uid']!=before['uid']:raise RuntimeError('Update continuity/version verification failed')
+        write_json(apk.with_suffix('.install.json'),dict(before=before,after=after,method='adb install -r',apk_sha256=a.sha256))
+        print(json.dumps(dict(update='success',before=before,after=after)));return
     if not 1<=a.repeats<=10 or not 15<=a.cooldown<=300:raise RuntimeError('Invalid repeat/cooldown bounds')
     root=a.output.resolve();root.mkdir(parents=True,exist_ok=True)
     d.run('shell','am','start','-n',PACKAGE+'/.MainActivity')
@@ -180,7 +203,14 @@ def main():
                     write_json(root/'progress.json',dict(phase='cooldown',seconds=a.cooldown))
                     time.sleep(a.cooldown)
     finally:
-        try:write_json(root/'restore-status.json',d.rpc('disarm'))
+        try:
+            state=d.rpc('status')
+            if not state['finished']:
+                d.rpc('abort')
+                for _ in range(20):
+                    if d.rpc('status')['finished']:break
+                    time.sleep(1)
+            write_json(root/'restore-status.json',d.rpc('disarm'))
         finally:compare(root)
 
 

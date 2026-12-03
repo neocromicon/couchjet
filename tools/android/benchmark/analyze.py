@@ -47,6 +47,7 @@ def lifecycle(events, start, end):
         if at < start:
             before = pending.copy()
     counts = counters(during, 0)
+    terminal_events=sum(e[4] for e in during if e[3] in TERMINALS)
     cohort = {e[2] for e in during if e[3] == 'planned'}
     outcomes = collections.Counter()
     for kind, at, source, key, value in events:
@@ -54,7 +55,7 @@ def lifecycle(events, start, end):
             outcomes[key] += value
             cohort.discard(source)
     return dict(counts=counts, pending_start=len(before), pending_end=len(pending),
-                window_balance_ok=counts.get('planned', 0) + len(before) == counts.get('terminal', 0) + len(pending),
+                source_linked_terminal_events=terminal_events, window_balance_ok=counts.get('planned', 0) + len(before) == terminal_events + len(pending),
                 planned_cohort_outcomes=dict(outcomes), planned_cohort_pending=len(cohort))
 
 
@@ -64,10 +65,10 @@ def codec_balance(events):
     route = n('decoded') - n('hidden') - n('render_start')
     release = n('render_start') - n('rendered_ok') - n('render_failed')
     retained = n('acquired') - sum(n(k) for k in ('processed', 'superseded', 'stopped_unprocessed', 'import_failed'))
-    handles = n('acquire_handles_received') - n('acquired') - n('stopped_before_acquire_ready') - n('acquire_fence_failed')
+    handles = n('acquire_handles_received') - n('acquired') - n('stopped_before_acquire_ready') - n('acquire_fence_failed') if 'acquire_handles_received' in c else None
     return dict(counts=c, route_pending=route, release_pending=release,
                 reader_retained=retained, acquire_handle_pending=handles,
-                nonnegative_balance=all(v >= 0 for v in (route, release, retained, handles)))
+                nonnegative_balance=all(v >= 0 for v in (route, release, retained, handles) if v is not None))
 
 
 def analyze(folder, start=None, end=None):

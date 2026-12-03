@@ -127,12 +127,12 @@ object BenchmarkRuntime {
         val lease=BenchmarkLease(spec,SystemClock.elapsedRealtime())
         val requested=configuration(context)
         val pad=PadState{}
-        val stats=JSONArray();val telemetry=JSONArray()
+        val stats=JSONArray();val telemetry=JSONArray();val ended=CompletableDeferred<Unit>()
         var activity=WeakReference<StreamActivity>(null)
         var thermalStatus=context.getSystemService(PowerManager::class.java).currentThermalStatus
         var thermalListener: PowerManager.OnThermalStatusChangedListener?=null
         var phase="connecting";var reason:String?=null;@Volatile var finishing=false;@Volatile var finished=false;var restored=false
-        val createdMs=SystemClock.elapsedRealtime();@Volatile var lastStatsMs=createdMs
+        val createdMs=SystemClock.elapsedRealtime();@Volatile var lastStatsMs=createdMs;@Volatile var lastVideoMs=createdMs
         var motionStartedNs=0L;var measurementStartNs=0L;var measurementEndNs=0L
         var startReport="";var endReport="";var logProcess:java.lang.Process?=null
         var logJob:Job?=null;var telemetryJob:Job?=null
@@ -144,7 +144,7 @@ object BenchmarkRuntime {
         return JSONObject().put("benchmark_build",BuildConfig.BENCHMARK_AVAILABLE).put("version_code",BuildConfig.VERSION_CODE)
             .put("source_commit",BuildConfig.SOURCE_COMMIT).put("armed",armed).put("run_id",r?.id ?: "").put("phase",r?.phase ?: "idle")
             .put("finished",r?.finished ?: true).put("reason",r?.reason ?: JSONObject.NULL)
-            .put("configuration_restored",r?.restored ?: true)
+            .put("configuration_restored",r?.restored ?: true).put("configuration",r?.requested ?: JSONObject.NULL)
             .put("measurement_start_ns",r?.measurementStartNs ?: 0).put("measurement_end_ns",r?.measurementEndNs ?: 0)
     }
     fun attach(a:StreamActivity) { current?.takeIf { !it.finished && a.intent.getStringExtra("benchmark_run_id")==it.id }?.activity=WeakReference(a) }
@@ -166,6 +166,7 @@ object BenchmarkRuntime {
         val r=current ?: return
         if(r.finished||r.activity.get()!==a)return
         val at=System.nanoTime()
+        if(event is EngineEvent.Ended)r.ended.complete(Unit)
         if(event is EngineEvent.Stats) synchronized(r) {
             if(r.stats.length()<5000) with(event.stats) {
                 r.stats.put(JSONObject().put("at_ns",at).put("interval_start_ns",r.previousStatsNs)
@@ -174,8 +175,10 @@ object BenchmarkRuntime {
                     .put("mbps",finite(mbps)).put("rtt_ms",finite(rttMs)).put("loss_pct",finite(lossPct)).put("frames_dropped",framesDropped.toString())
                     .put("framegen_behind",framegenBehind))
                 r.previousStatsNs=at;r.lastStatsMs=SystemClock.elapsedRealtime()
+                if(fpsPresented>1f && fpsNet>1f)r.lastVideoMs=r.lastStatsMs
             }
         }
+        if(event !is EngineEvent.Streaming && event !is EngineEvent.Ended && event !is EngineEvent.PasscodeNeeded && event !is EngineEvent.Reconnecting)return
         main.post {
             if(r!==current||r.finishing)return@post
             when(event) {
@@ -200,7 +203,7 @@ object BenchmarkRuntime {
                     r.lease.expired(now) -> "host_lease_expired"
                     now-r.createdMs>60_000 && r.phase=="connecting" -> "connect_timeout"
                     now-r.createdMs>120_000 && r.phase=="awaiting_scene" -> "scene_gate_timeout"
-                    r.phase in listOf("warming","measuring") && now-r.lastStatsMs>10_000 -> "video_stats_stalled"
+                    r.phase in listOf("warming","measuring") && (now-r.lastStatsMs>10_000 || now-r.lastVideoMs>10_000) -> "video_stats_stalled"
                     r.thermalStatus>=PowerManager.THERMAL_STATUS_CRITICAL -> "critical_thermal_status"
                     runCatching { NativeWindow.benchmarkFailed() }.getOrDefault(true) -> "native_errors_or_capture_overflow"
                     else -> null
@@ -247,7 +250,7 @@ object BenchmarkRuntime {
             r.phase="exporting"
             scope.launch(Dispatchers.IO) {
                 try {
-                    delay(600)
+                    check(withTimeoutOrNull(8000){r.ended.await();true}==true) { "Stream did not finish" }
                     r.logProcess?.destroy();withTimeoutOrNull(2000){r.logJob?.join()};r.logJob?.cancel();r.telemetryJob?.cancelAndJoin()
                     NativeWindow.benchmarkStop()
                     r.endReport=NativeWindow.frameGenerationReport()
@@ -266,7 +269,7 @@ object BenchmarkRuntime {
                         if(!r.restored)r.reason="configuration_restore_failed"
                         r.finished=true;r.phase=if(r.reason==null)"done" else "aborted"
                         val meta=JSONObject().put("schema",1).put("run_id",r.id).put("name",r.spec.name)
-                            .put("phase",r.phase).put("reason",r.reason ?: JSONObject.NULL).put("configuration_restored",r.restored)
+                            .put("stream_ended",r.ended.isCompleted).put("phase",r.phase).put("reason",r.reason ?: JSONObject.NULL).put("configuration_restored",r.restored)
                             .put("version_code",BuildConfig.VERSION_CODE).put("source_commit",BuildConfig.SOURCE_COMMIT)
                             .put("configuration",r.requested).put("stick_x",r.spec.stickX).put("stick_y",0)
                             .put("encoded_right_x",(r.spec.stickX*32767f).toInt()).put("buttons",0).put("left_stick","neutral")
