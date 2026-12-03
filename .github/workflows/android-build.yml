@@ -69,6 +69,7 @@ jobs:
         run: |
           node --test tools/android/backup_key.test.mjs
           python3 -m unittest discover -s tools/android -p 'test_*.py'
+          python3 -m unittest discover -s tools/android/benchmark -p 'test_*.py'
           cargo test -p rp-media --lib --locked
           cargo clippy -p rp-media --target aarch64-linux-android --locked -- -D warnings
           node tools/framegen/run.mjs
@@ -176,6 +177,7 @@ jobs:
         run: |
           node --test tools/android/backup_key.test.mjs
           python3 -m unittest discover -s tools/android -p 'test_*.py'
+          python3 -m unittest discover -s tools/android/benchmark -p 'test_*.py'
           cargo test -p rp-media --lib --locked
           cargo clippy -p rp-media --target aarch64-linux-android --locked -- -D warnings
           node tools/framegen/run.mjs
