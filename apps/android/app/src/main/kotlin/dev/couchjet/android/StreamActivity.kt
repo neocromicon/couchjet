@@ -419,6 +419,10 @@ class StreamActivity : ComponentActivity() {
         rumbleOn = settings.haptics
         gamepads.setMap(settings.buttonMap)
         NativeWindow.smootherMotion(settings.smootherMotion)
+        NativeWindow.frameGenerationQuality(
+            settings.frameGenerationQuality.id, settings.frameGenerationFeatures,
+            settings.frameGenerationDebug.id, settings.frameGenerationConsistency, settings.frameGenerationResidual,
+        )
         // The same picture and sound as on the LAN; only how the console is found differs.
         val remoteConfig = remote?.let {
             EngineRemoteConfig(

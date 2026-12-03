@@ -570,6 +570,20 @@ mod jni {
     /// on the video layer), and a new config field would change the Swift bindings too.
     pub static SMOOTHER_MOTION: AtomicBool = AtomicBool::new(false);
 
+    /// Android-only quality settings; independent of the shared UniFFI schema.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationQuality(
+        _env: *mut c_void,
+        _this: *mut c_void,
+        profile: i32,
+        features: i32,
+        debug: i32,
+        consistency: f32,
+        residual: f32,
+    ) {
+        rp_media::frame_quality::configure(profile, features, debug, consistency, residual);
+    }
+
     /// `NativeWindow.smootherMotion(on: Boolean)`: whether streams started from now on show a
     /// generated frame between real ones while the game runs at 30
     /// (`rp_media::android::McSink::set_frame_generation`). Off until called.

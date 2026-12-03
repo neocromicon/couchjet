@@ -231,6 +231,7 @@ private fun SettingsContent(byController: Boolean) {
                 smoother = it
                 settings.smootherMotion = it
             }
+            if (smoother) FrameGenerationSettings(settings)
         }
 
         Section("Controllers") {
@@ -356,6 +357,50 @@ private fun SettingsContent(byController: Boolean) {
                 ring = true,
                 supporting = "Open-source packages in Couchjet",
             )
+        }
+    }
+}
+
+@Composable
+private fun FrameGenerationSettings(settings: AppSettings) {
+    var profile by remember { mutableStateOf(settings.frameGenerationQuality) }
+    var advanced by remember { mutableStateOf(false) }
+    var features by remember { mutableIntStateOf(settings.frameGenerationFeatures) }
+    var debug by remember { mutableStateOf(settings.frameGenerationDebug) }
+    var consistency by remember { mutableStateOf(settings.frameGenerationConsistency) }
+    var residual by remember { mutableStateOf(settings.frameGenerationResidual) }
+    Item("Frame generation quality", supporting = "Applies next time you play.")
+    FrameGenerationQuality.entries.forEach { q ->
+        RadioItem(q.title, profile == q, supporting = q.detail) {
+            profile = q
+            settings.frameGenerationQuality = q
+        }
+    }
+    if (profile != FrameGenerationQuality.Original) {
+        Toggle("Advanced frame generation", advanced) { advanced = it }
+        if (advanced) {
+            listOf(1 to "Disocclusion detection", 2 to "Confidence masking", 4 to "Edge-aware interpolation", 8 to "Adaptive reconstruction").forEach { (bit, title) ->
+                Toggle(title, features and bit != 0) { on ->
+                    features = if (on) features or bit else features and bit.inv()
+                    settings.frameGenerationFeatures = features
+                }
+            }
+            Item("Motion consistency", below = {
+                Choices(listOf(0.75f, 1.5f, 3f), consistency, { when (it) { 0.75f -> "Strict"; 3f -> "Loose"; else -> "Normal" } }) {
+                    consistency = it; settings.frameGenerationConsistency = it
+                }
+            })
+            Item("Color tolerance", below = {
+                Choices(listOf(0.06f, 0.12f, 0.24f), residual, { when (it) { 0.06f -> "Strict"; 0.24f -> "Loose"; else -> "Normal" } }) {
+                    residual = it; settings.frameGenerationResidual = it
+                }
+            })
+            Item("Debug view", supporting = "Shows masks on generated frames and samples diagnostics in logcat. Adds measurement overhead.")
+            FrameGenerationDebug.entries.forEach { view ->
+                RadioItem(view.title, debug == view) {
+                    debug = view; settings.frameGenerationDebug = view
+                }
+            }
         }
     }
 }

@@ -10,6 +10,8 @@ object NativeWindow {
     external fun init(context: Context)
     /** Smoother motion for streams started after this call: a made-up frame between real ones while the game runs at 30. */
     external fun smootherMotion(on: Boolean)
+    /** Quality settings are snapshotted for the next stream; IDs are stable enum IDs. */
+    external fun frameGenerationQuality(profile: Int, features: Int, debug: Int, consistency: Float, residual: Float)
     /** Releases a window that never reached EngineStream.start. */
     external fun release(window: Long)
 }

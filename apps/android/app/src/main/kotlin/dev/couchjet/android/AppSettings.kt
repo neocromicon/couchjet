@@ -39,6 +39,19 @@ fun fitRows(widthPx: Int, heightPx: Int): Int {
 /** What a stream asks the console for: the picture part of the engine config. */
 data class Picture(val height: Int, val fps: Int, val hdr: Boolean, val highQuality: Boolean)
 
+/** Stable native IDs, independent of the stream bitrate/size Quality setting. */
+enum class FrameGenerationQuality(val id: Int, val title: String, val detail: String) {
+    Original(0, "Original", "Reference algorithm"),
+    Performance(1, "Performance", "Small reliability map; lowest additional cost"),
+    Balanced(2, "Balanced", "Denser reliability map and fine edge detection"),
+    Quality(3, "Quality", "Finest reliability map and refined inverse warping"),
+}
+
+enum class FrameGenerationDebug(val id: Int, val title: String) {
+    Off(0, "Off"), Motion(1, "Motion vectors"), Confidence(2, "Confidence"),
+    Edges(3, "Edges"), Occlusion(4, "Occlusion / disocclusion"), Fallback(5, "Adaptive fallback"),
+}
+
 /**
  * The app's settings, in the shared "couchjet" preferences. The button symbols live under the key
  * TouchControls already uses ([GLYPHS_KEY]), so the picker there and the one in Settings agree.
@@ -63,6 +76,29 @@ class AppSettings(private val prefs: SharedPreferences, private val tv: Boolean 
     var smootherMotion: Boolean
         get() = prefs.getBoolean(SMOOTHER_MOTION, false)
         set(v) = prefs.edit().putBoolean(SMOOTHER_MOTION, v).apply()
+
+    var frameGenerationQuality: FrameGenerationQuality
+        get() = FrameGenerationQuality.entries.firstOrNull { it.name == prefs.getString("framegen.quality", null) }
+            ?: FrameGenerationQuality.Original
+        set(v) = prefs.edit().putString("framegen.quality", v.name).apply()
+
+    /** Bit mask: disocclusion, confidence, edges, adaptive reconstruction. */
+    var frameGenerationFeatures: Int
+        get() = prefs.getInt("framegen.features", 15) and 15
+        set(v) = prefs.edit().putInt("framegen.features", v and 15).apply()
+
+    var frameGenerationDebug: FrameGenerationDebug
+        get() = FrameGenerationDebug.entries.firstOrNull { it.name == prefs.getString("framegen.debug", null) }
+            ?: FrameGenerationDebug.Off
+        set(v) = prefs.edit().putString("framegen.debug", v.name).apply()
+
+    var frameGenerationConsistency: Float
+        get() = prefs.getFloat("framegen.consistency", 1.5f).let { if (it.isFinite()) it.coerceIn(0.25f, 8f) else 1.5f }
+        set(v) = prefs.edit().putFloat("framegen.consistency", if (v.isFinite()) v.coerceIn(0.25f, 8f) else 1.5f).apply()
+
+    var frameGenerationResidual: Float
+        get() = prefs.getFloat("framegen.residual", 0.12f).let { if (it.isFinite()) it.coerceIn(0.02f, 0.5f) else 0.12f }
+        set(v) = prefs.edit().putFloat("framegen.residual", if (v.isFinite()) v.coerceIn(0.02f, 0.5f) else 0.12f).apply()
 
     var haptics: Boolean
         get() = prefs.getBoolean(HAPTICS, true)
