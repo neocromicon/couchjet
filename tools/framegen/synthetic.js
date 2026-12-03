@@ -135,6 +135,11 @@ try {
                 draw(filters[p-1],filtered,[['flow',flow],['luma_earlier',ep[0]],['luma_later',lp[0]],['earlier',e],['later',l]],common);
                 draw(analyze[p-1],masks,ai,common);
             }
+            if(p===4){
+              draw(filters[p-1],filtered,[['flow',flow],['luma_earlier',ep[0]],['luma_later',lp[0]],['earlier',e],['later',l]],common);
+              draw(analyze[p-1],masks,ai,common);draw(adaptive[p-1],out,inputs,common);
+              row.profiles[row.profiles.length-1].fused_refinement_mae=mae(read(out),gt);
+            }
             // Compile/run every debug view and every independent feature ablation.
             for(let d=1;d<=5;d++)draw(adaptive[p-1],out,inputs,{...common,debug_view:[d]});
             for(let bit=0;bit<4;bit++) {
@@ -152,5 +157,26 @@ try {
         }
         results.push(row);
     }
-    document.getElementById('result').textContent=JSON.stringify({renderer:gl.getParameter(gl.RENDERER),note:'Synthetic RGB shader tests; not Android decoder, compositor, or Mali performance. Cuts/reversals are reported, not assumed recoverable from two endpoints.',failures:fail,results});
+    // Production integer detector reduction, including a partial packed column.
+    function integerTarget(w,h){
+      const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA32UI,w,h,0,gl.RGBA_INTEGER,gl.UNSIGNED_INT,null);
+      for(const f of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,f,gl.NEAREST);
+      for(const f of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,f,gl.CLAMP_TO_EDGE);
+      const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);
+      check(gl.checkFramebufferStatus(gl.FRAMEBUFFER)===gl.FRAMEBUFFER_COMPLETE,'integer detector framebuffer');return {t,f,w,h};
+    }
+    const reductionFirst=program('detector_reduce.frag','#define FIRST\n'),reductionNext=program('detector_reduce.frag');
+    const detectorChecks=[];
+    for(const [across,down] of [[49,7],[480,270],[1,1]]){
+      const packed=Math.ceil(across/4),a=new Uint8Array(packed*down*4),b=new Uint8Array(a.length);
+      let sum=0,changed=0;
+      for(let y=0;y<down;y++)for(let x=0;x<packed*4;x++){let i=y*packed*4+x;a[i]=(i*17+13)%256;b[i]=(i*11+23)%256;if(x<across){let d=Math.abs(a[i]-b[i]);sum+=d;changed+=d>6;}}
+      const ta=texture(packed,down,a,false),tb=texture(packed,down,b,false);let w=Math.ceil(packed/8),h=Math.ceil(down/8),last=integerTarget(w,h);
+      draw(reductionFirst,last,[['current_samples',ta],['reference_samples',tb]],{across:[across]});
+      while(w>1||h>1){w=Math.ceil(w/8);h=Math.ceil(h/8);let next=integerTarget(w,h);draw(reductionNext,next,[['partial',last]]);last=next;}
+      const sums=new Uint32Array(4);gl.bindFramebuffer(gl.FRAMEBUFFER,last.f);gl.readPixels(0,0,1,1,gl.RGBA_INTEGER,gl.UNSIGNED_INT,sums);
+      check(sums[0]===sum&&sums[1]===changed,'exact integer reduction '+across+'x'+down);detectorChecks.push({across,down,sum:sums[0],changed:sums[1],readback_bytes:16});
+    }
+    document.getElementById('result').textContent=JSON.stringify({detectorChecks,renderer:gl.getParameter(gl.RENDERER),note:'Synthetic RGB shader tests; not Android decoder, compositor, or Mali performance. Cuts/reversals are reported, not assumed recoverable from two endpoints.',failures:fail,results});
 } catch(e) {document.getElementById('result').textContent=JSON.stringify({error:e.stack,failures:['shader harness']});}

@@ -365,6 +365,7 @@ private fun SettingsContent(byController: Boolean) {
 private fun FrameGenerationSettings(settings: AppSettings) {
     var profile by remember { mutableStateOf(settings.frameGenerationQuality) }
     var advanced by remember { mutableStateOf(false) }
+    var fused by remember { mutableStateOf(settings.fusedMobile) }
     var fences by remember { mutableStateOf(settings.experimentalFences) }
     var reduce by remember { mutableStateOf(settings.detectorReduction) }
     var invasive by remember { mutableStateOf(settings.invasiveProfiling) }
@@ -385,6 +386,7 @@ private fun FrameGenerationSettings(settings: AppSettings) {
     Toggle("GPU performance diagnostics", profiling, supporting = "Separate from debug views. Applies next stream. Export with Report a problem.") {
         profiling=it; settings.frameGenerationProfiling=it
     }
+    if(profile == FrameGenerationQuality.PerformancePlus) Toggle("Fused mobile refinement", fused, supporting = "Experimental: avoids one small FBO pass. Applies next stream.") { fused=it;settings.fusedMobile=it }
     Toggle("Experimental GPU fences", fences, supporting = "Bounded deferred decoder-buffer release. Applies next stream.") { fences=it;settings.experimentalFences=it }
     Toggle("GPU detector reduction", reduce, supporting = "Same-frame statistics instead of full sample readback. Applies next stream.") { reduce=it;settings.detectorReduction=it }
     if(profiling) Toggle("Invasive stage timing", invasive, supporting = "Adds synchronization. Diagnostic runs only; never compare gameplay FPS with this on.") { invasive=it;settings.invasiveProfiling=it }

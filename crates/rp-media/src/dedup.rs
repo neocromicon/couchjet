@@ -435,3 +435,15 @@ mod tests {
         assert!(!detector.is_repeat(&short));
     }
 }
+
+#[cfg(test)] mod reduced_tests {
+ use super::*;
+ #[test] fn exact_metrics_follow_cpu_reference_over_repeats_cuts_and_stills(){
+  let mut cpu=Detector::default();let mut gpu=Detector::default();let mut reference:Vec<u8>=Vec::new();
+  for i in 0..180 {let bytes:Vec<u8>=(0..60).map(|p|if i>120{240}else{((p*17+(i/2)*3)%256)as u8}).collect();
+   let a=cpu.look_sampled((40,24),|out|out.extend_from_slice(&bytes));
+   let b=if reference.is_empty(){gpu.reset();Seen::default()}else{let sum=bytes.iter().zip(&reference).map(|(a,b)|a.abs_diff(*b)as u64).sum();let changed=bytes.iter().zip(&reference).filter(|(a,b)|a.abs_diff(**b)>6).count();gpu.look_metrics((40,24),sum,changed as u64,60)};
+   assert_eq!(a,b,"source {i}");if !b.repeat{reference=bytes;}
+  }
+ }
+}

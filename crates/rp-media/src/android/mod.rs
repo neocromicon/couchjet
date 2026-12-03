@@ -636,6 +636,7 @@ impl VideoSink for McSink {
     }
 
     fn submit(&mut self, au: &[u8], _frame_index: u16, _is_idr: Option<bool>, arrival: Instant) -> Result<()> {
+        crate::frame_quality::received();
         let entered = Instant::now();
         let result = self.feed(au, arrival, entered);
         if !matches!(result, Ok(false) | Err(Error::NotConfigured)) {

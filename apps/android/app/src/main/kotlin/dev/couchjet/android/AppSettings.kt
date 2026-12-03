@@ -84,6 +84,9 @@ class AppSettings(private val prefs: SharedPreferences, private val tv: Boolean 
         set(v) = prefs.edit().putString("framegen.quality", v.name).apply()
 
     /** Bit mask: disocclusion, confidence, edges, adaptive reconstruction. */
+    var fusedMobile: Boolean
+        get() = prefs.getBoolean("framegen.fused", false)
+        set(v) = prefs.edit().putBoolean("framegen.fused", v).apply()
     var experimentalFences: Boolean
         get() = prefs.getBoolean("framegen.fences", false)
         set(v) = prefs.edit().putBoolean("framegen.fences", v).apply()

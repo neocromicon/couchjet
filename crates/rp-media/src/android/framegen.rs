@@ -178,7 +178,11 @@ impl FrameGen {
             size.1 as i32,
             ImageFormat::PRIVATE,
             HardwareBufferUsage::GPU_SAMPLED_IMAGE,
-            if crate::frame_quality::experiment(){8}else{MAX_IMAGES},
+            if crate::frame_quality::experiment() {
+                8
+            } else {
+                MAX_IMAGES
+            },
         ) {
             Ok(reader) => reader,
             Err(e) => {
@@ -341,8 +345,8 @@ fn seconds() -> f64 {
 #[derive(Default)]
 struct Due {
     generated: Option<f64>,
-    retry:Option<f64>,
-    generated_id:Option<u64>,
+    retry: Option<f64>,
+    generated_id: Option<u64>,
     real: Option<(Rc<Held>, f64)>,
 }
 
@@ -350,7 +354,9 @@ impl Due {
     /// When the thread has to be awake next, in seconds on [`seconds`]' clock.
     fn next(&self) -> Option<f64> {
         let real = self.real.as_ref().map(|(_, at)| at - REAL_EARLY);
-        self.generated.map(|at| (at - GENERATED_EARLY).max(self.retry.unwrap_or(0.0))).or(real)
+        self.generated
+            .map(|at| (at - GENERATED_EARLY).max(self.retry.unwrap_or(0.0)))
+            .or(real)
     }
 
     /// Hands over what is due at `now`, the generated frame first.
@@ -359,23 +365,42 @@ impl Due {
             if now < at - GENERATED_EARLY {
                 return;
             }
-            let ready=gl.generated_ready();
-            if !ready && now-at<=GENERATED_LATE{self.retry=Some(now+0.0005);return;}
-            self.retry=None;
+            let ready = gl.generated_ready();
+            if !ready && now - at <= GENERATED_LATE {
+                self.retry = Some(now + 0.0005);
+                return;
+            }
+            self.retry = None;
             self.generated = None;
-            let id=self.generated_id.take().expect("planned generation id");
+            let id = self.generated_id.take().expect("planned generation id");
             let c = &shared.counters;
             // A generated frame this late would only delay the real one behind it.
             if now - at > GENERATED_LATE {
                 report.late += 1;
-                report.life.terminal(id,if ready{"slot_expired_ready_at_poll"}else{"slot_expired_gpu_pending"});
-            } else if shared.presenting.load(Relaxed) && gl.swap(at,true) {
+                report.life.terminal(
+                    id,
+                    if ready {
+                        "slot_expired_ready_at_poll"
+                    } else {
+                        "slot_expired_gpu_pending"
+                    },
+                );
+            } else if shared.presenting.load(Relaxed) && gl.swap(at, true) {
                 Counters::add(&c.presented);
                 Counters::add(&c.generated);
-                report.life.terminal(id,"egl_generated");
+                report.life.terminal(id, "egl_generated");
                 report.presented_generated += 1;
                 report.submission(seconds(), at);
-            }else{report.life.terminal(id,if shared.presenting.load(Relaxed){"egl_generated_failed"}else{"hidden_generated"});}
+            } else {
+                report.life.terminal(
+                    id,
+                    if shared.presenting.load(Relaxed) {
+                        "egl_generated_failed"
+                    } else {
+                        "hidden_generated"
+                    },
+                );
+            }
         }
         if let Some((frame, at)) = self.real.take_if(|(_, at)| now >= *at - REAL_EARLY) {
             show(gl, shared, &frame, at, report);
@@ -399,8 +424,10 @@ impl Due {
 
     /// Frames go straight to the screen again: what is waiting is older than what is shown
     /// next. Counted like a decoded frame replaced by a newer one.
-    fn cancel(&mut self, counters: &Counters, report:&mut Report) {
-        if let Some(id)=self.generated_id.take(){report.life.terminal(id,"cadence_cancelled");}
+    fn cancel(&mut self, counters: &Counters, report: &mut Report) {
+        if let Some(id) = self.generated_id.take() {
+            report.life.terminal(id, "cadence_cancelled");
+        }
         self.generated = None;
         if self.real.take().is_some() {
             Counters::add(&counters.dropped_superseded);
@@ -409,21 +436,21 @@ impl Due {
 }
 
 /// Draws a decoded frame and hands it to the compositor, for the time `at`.
-fn show(gl: &mut Gl, shared: &Shared, frame: &Held, at: f64, report:&mut Report) {
+fn show(gl: &mut Gl, shared: &Shared, frame: &Held, at: f64, report: &mut Report) {
     let c = &shared.counters;
     if !shared.presenting.load(Relaxed) {
         Counters::add(&c.skipped_hidden);
-        report.life.event(frame.pts_us,"hidden_real");
+        report.life.event(frame.pts_us, "hidden_real");
         return;
     }
     gl.blit(frame);
-    if !gl.swap(at,false) {
+    if !gl.swap(at, false) {
         // The window is gone, or would not take the frame.
-        report.life.event(frame.pts_us,"egl_real_failed");
+        report.life.event(frame.pts_us, "egl_real_failed");
         Counters::add(&c.dropped_no_drawable);
         return;
     }
-    report.life.event(frame.pts_us,"egl_real");
+    report.life.event(frame.pts_us, "egl_real");
     let now = shared.us(Instant::now());
     let since = now.saturating_sub(frame.pts_us);
     Counters::add(&c.presented);
@@ -436,12 +463,15 @@ fn show(gl: &mut Gl, shared: &Shared, frame: &Held, at: f64, report:&mut Report)
 }
 
 /// The newest image the reader has, and how many older ones it replaced. `None`: nothing new.
-fn newest(reader: &ImageReader,life:&mut crate::lifecycle::Life) -> Option<(Image, u64)> {
+fn newest(reader: &ImageReader, life: &mut crate::lifecycle::Life) -> Option<(Image, u64)> {
     let mut found: Option<(Image, u64)> = None;
     // Each image taken here is given back before the next is asked for, so the reader's limit
     // is never met; the loop ends when the queue is empty.
     while let Ok(AcquireResult::Image(image)) = reader.acquire_next_image() {
-        life.event(image.timestamp().unwrap_or(0).max(0)as u64/1000,"reader_received");
+        life.event(
+            image.timestamp().unwrap_or(0).max(0) as u64 / 1000,
+            "reader_received",
+        );
         let replaced = found.take().map_or(0, |(_, replaced)| replaced + 1);
         found = Some((image, replaced));
     }
@@ -505,7 +535,7 @@ fn run(
         }
         let now = seconds();
         due.present(&mut gl, shared, &mut report, now);
-        let Some((image, replaced)) = newest(reader,&mut report.life) else {
+        let Some((image, replaced)) = newest(reader, &mut report.life) else {
             let until = due
                 .next()
                 .map_or(POLL, |next| Duration::from_secs_f64((next - now).max(0.0)));
@@ -515,16 +545,18 @@ fn run(
         // Replaced before their turn: this thread was busy when they arrived.
         c.dropped_superseded.fetch_add(replaced, Relaxed);
         report.replaced += replaced as u32;
-        report.life.add("reader_acquired",replaced+1);report.life.add("reader_superseded",replaced);
+        report.life.add("reader_acquired", replaced + 1);
+        report.life.add("reader_superseded", replaced);
+        let source_id = image.timestamp().unwrap_or(0).max(0) as u64 / 1000;
         let Some(frame) = gl.hold(image).map(Rc::new) else {
-            report.life.add("image_import_failed",1);
+            report.life.event(source_id, "image_import_failed");
             Counters::add(&c.decode_errors);
             continue;
         };
         if !through {
             // Shown first, without a moment's delay; then only looked at.
-            due.cancel(c,&mut report);
-            show(&mut gl, shared, &frame, seconds(),&mut report);
+            due.cancel(c, &mut report);
+            show(&mut gl, shared, &frame, seconds(), &mut report);
         }
         let looked = Instant::now();
         let seen = gl.look(&mut detector, &frame);
@@ -534,9 +566,11 @@ fn run(
         let at_us = frame
             .pts_us
             .saturating_sub(shared.lag(frame.pts_us).unwrap_or(0));
-        report.life.event(frame.pts_us,"reader_processed");
-        report.life.add("repeat_detected",u64::from(seen.repeat));report.life.add("still_detected",u64::from(seen.still));report.life.add("cut_detected",u64::from(seen.cut));
-        let resting=pacer.resting();
+        report.life.event(frame.pts_us, "reader_processed");
+        report.life.add("repeat_detected", u64::from(seen.repeat));
+        report.life.add("still_detected", u64::from(seen.still));
+        report.life.add("cut_detected", u64::from(seen.cut));
+        let resting = pacer.resting();
         let step = pacer.frame(Arrival {
             at_us,
             seen,
@@ -547,33 +581,52 @@ fn run(
         report.repeats += u32::from(step.repeat);
         report.held += u32::from(step.held);
         if !seen.repeat {
-            if !through{report.life.event(frame.pts_us,"not_started_passthrough_or_cadence");}
-            else if seen.cut{report.life.event(frame.pts_us,"not_started_cut");}
-            else if seen.still{report.life.event(frame.pts_us,"not_started_still");}
-            else if resting{report.life.event(frame.pts_us,"not_started_overload");}
-            else if !gl.able(&frame){report.life.event(frame.pts_us,"not_started_unsupported");}
-            else if !matches!(step.turn,Turn::Show{between:true}){report.life.event(frame.pts_us,"not_started_gap_or_cadence");}
+            if !through {
+                report
+                    .life
+                    .event(frame.pts_us, "not_started_passthrough_or_cadence");
+            } else if seen.cut {
+                report.life.event(frame.pts_us, "not_started_cut");
+            } else if seen.still {
+                report.life.event(frame.pts_us, "not_started_still");
+            } else if resting {
+                report.life.event(frame.pts_us, "not_started_overload");
+            } else if !gl.able(&frame) {
+                report.life.event(frame.pts_us, "not_started_unsupported");
+            } else if !matches!(step.turn, Turn::Show { between: true }) {
+                report
+                    .life
+                    .event(frame.pts_us, "not_started_gap_or_cadence");
+            }
         }
         match step.turn {
-            Turn::LeftOut => report.left_out += u32::from(through),
+            Turn::LeftOut => {
+                report.life.event(frame.pts_us, "repeat_suppressed");
+                report.left_out += u32::from(through);
+            }
             Turn::Watched => {}
             Turn::Show { between } => {
                 // One frame at a time waits for its slot; the one before goes out first, at
                 // its own time.
                 due.settle(&mut gl, shared, &mut report, stop);
                 let made = before.as_ref().filter(|_| between).is_some_and(|earlier| {
-                    report.life.event(frame.pts_us,"eligible_pair");report.life.plan(frame.pts_us);
+                    report.life.event(frame.pts_us, "eligible_pair");
+                    report.life.plan(frame.pts_us);
                     let started = Instant::now();
                     let made = gl.interpolate(earlier, &frame);
                     // The look for a repeat counts: it is time this frame's turn took.
                     let took_us = started.elapsed().as_micros() as u64 + looked_us;
                     if made {
-                        report.life.event(frame.pts_us,"computed");
+                        report.life.event(frame.pts_us, "computed");
                         report.made(took_us);
                     }
-                    if !made{report.life.terminal(frame.pts_us,"compute_failed");}
+                    if !made {
+                        report.life.terminal(frame.pts_us, "compute_failed");
+                    }
                     // Async submission wall is not GPU completion time; deadline failures are counted separately.
-                    if !gl.async_pipeline(){report.rests += u32::from(pacer.ran(took_us));}
+                    if !gl.async_pipeline() {
+                        report.rests += u32::from(pacer.ran(took_us));
+                    }
                     made
                 });
                 let now = seconds();
@@ -585,19 +638,39 @@ fn run(
                 // A picture made and then given up stays in the back buffer until the real
                 // frame is drawn over it.
                 due.generated = slots.generated.filter(|_| made);
-                if made{if due.generated.is_some(){due.generated_id=Some(frame.pts_us);}else{report.life.terminal(frame.pts_us,"scheduler_no_room");}}
+                if made {
+                    if due.generated.is_some() {
+                        due.generated_id = Some(frame.pts_us);
+                    } else {
+                        report.life.terminal(frame.pts_us, "scheduler_no_room");
+                    }
+                }
                 due.real = Some((Rc::clone(&frame), slots.real));
             }
         }
         before = Some(frame);
         through = always || pacer.generating();
-        if report.frames.is_multiple_of(30){
-            crate::frame_quality::pin("lifecycle",format!("media_submitted_total={} media_decoded_total={} media_hidden_total={}\n{}",c.submitted.load(Relaxed),c.decoded.load(Relaxed),c.skipped_hidden.load(Relaxed),report.life.snapshot()));
+        if report.frames.is_multiple_of(30) {
+            crate::frame_quality::pin(
+                "lifecycle",
+                format!(
+                    "received_au_calls_process_total={} media_submitted_total={} media_decoded_total={} media_hidden_total={}\n{}",
+                    crate::frame_quality::received_total(),
+                    c.submitted.load(Relaxed),
+                    c.decoded.load(Relaxed),
+                    c.skipped_hidden.load(Relaxed),
+                    report.life.snapshot()
+                ),
+            );
         }
         report.frame(pacer.behind());
     }
     // Before the context: the frames' textures are deleted in it.
-    report.life.finish();crate::frame_quality::pin("lifecycle_final",report.life.snapshot());
+    if let Some((frame, _)) = &due.real {
+        report.life.event(frame.pts_us, "real_stream_stop");
+    }
+    report.life.finish();
+    crate::frame_quality::pin("lifecycle_final", report.life.snapshot());
     drop((before, due));
     c.framegen_behind.store(false, Relaxed);
 }
@@ -605,7 +678,7 @@ fn run(
 /// A line in logcat every [`REPORT_EVERY`] frames, so a run can be judged.
 #[derive(Default)]
 struct Report {
-    life:crate::lifecycle::Life,
+    life: crate::lifecycle::Life,
     frames: u32,
     made: u32,
     made_us: u64,
@@ -681,9 +754,9 @@ impl Report {
             self.submission_abs_us / f64::from(self.submission_count.max(1)),
             self.submission_max_us,
         ));
-        let life=std::mem::take(&mut self.life);
+        let life = std::mem::take(&mut self.life);
         *self = Self::default();
-        self.life=life;
+        self.life = life;
         self.started = Some(Instant::now());
     }
 }

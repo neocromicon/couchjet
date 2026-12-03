@@ -28,6 +28,7 @@ pub mod dedup;
 pub mod frame_quality;
 pub mod latency;
 pub mod lifecycle;
+pub mod fence_queue;
 pub mod motion;
 pub mod pace;
 pub mod skip;
