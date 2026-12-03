@@ -44,6 +44,7 @@ enum class FrameGenerationQuality(val id: Int, val title: String, val detail: St
     Original(0, "Original", "Reference algorithm"),
     Performance(1, "Performance", "Small reliability map; lowest additional cost"),
     Balanced(2, "Balanced", "Denser reliability map and fine edge detection"),
+    AdaptiveRGB(5, "Adaptive RGB", "Cached color patches with reference refinement; experimental"),
     PerformancePlus(4, "Performance+", "Mobile luma search and low-bandwidth reconstruction"),
     Quality(3, "Quality", "Finest reliability map and refined inverse warping"),
 }
@@ -84,6 +85,15 @@ class AppSettings(private val prefs: SharedPreferences, private val tv: Boolean 
         set(v) = prefs.edit().putString("framegen.quality", v.name).apply()
 
     /** Bit mask: disocclusion, confidence, edges, adaptive reconstruction. */
+    var stableSourceClock: Boolean
+        get() = prefs.getBoolean("framegen.sourceClock", false)
+        set(v) = prefs.edit().putBoolean("framegen.sourceClock", v).apply()
+    var readerHandoff: Boolean
+        get() = prefs.getBoolean("framegen.readerHandoff", false)
+        set(v) = prefs.edit().putBoolean("framegen.readerHandoff", v).apply()
+    var hybridRetirement: Boolean
+        get() = prefs.getBoolean("framegen.hybridRetirement", false)
+        set(v) = prefs.edit().putBoolean("framegen.hybridRetirement", v).apply()
     var fusedMobile: Boolean
         get() = prefs.getBoolean("framegen.fused", false)
         set(v) = prefs.edit().putBoolean("framegen.fused", v).apply()

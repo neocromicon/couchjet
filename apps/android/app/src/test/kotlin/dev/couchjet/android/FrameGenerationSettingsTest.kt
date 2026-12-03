@@ -49,6 +49,25 @@ class FrameGenerationSettingsTest {
         assertTrue(reopened.fusedMobile)
     }
 
+    @Test fun `round four is opt in and preserves existing stored profile`() {
+        val prefs = MemoryPrefs()
+        val settings = AppSettings(prefs)
+        settings.frameGenerationQuality = FrameGenerationQuality.PerformancePlus
+        assertFalse(settings.stableSourceClock)
+        assertFalse(settings.readerHandoff)
+        assertFalse(settings.hybridRetirement)
+        settings.stableSourceClock = true
+        settings.readerHandoff = true
+        settings.hybridRetirement = true
+        val reopened = AppSettings(prefs)
+        assertEquals(FrameGenerationQuality.PerformancePlus, reopened.frameGenerationQuality)
+        assertTrue(reopened.stableSourceClock)
+        assertTrue(reopened.readerHandoff)
+        assertTrue(reopened.hybridRetirement)
+        settings.frameGenerationQuality = FrameGenerationQuality.AdaptiveRGB
+        assertEquals(FrameGenerationQuality.AdaptiveRGB, AppSettings(prefs).frameGenerationQuality)
+    }
+
     @Test fun `invalid tuning values cannot reach native shaders`() {
         val settings = AppSettings(MemoryPrefs())
         settings.frameGenerationConsistency = Float.NaN

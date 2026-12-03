@@ -365,6 +365,9 @@ private fun SettingsContent(byController: Boolean) {
 private fun FrameGenerationSettings(settings: AppSettings) {
     var profile by remember { mutableStateOf(settings.frameGenerationQuality) }
     var advanced by remember { mutableStateOf(false) }
+    var stableClock by remember { mutableStateOf(settings.stableSourceClock) }
+    var handoff by remember { mutableStateOf(settings.readerHandoff) }
+    var hybrid by remember { mutableStateOf(settings.hybridRetirement) }
     var fused by remember { mutableStateOf(settings.fusedMobile) }
     var fences by remember { mutableStateOf(settings.experimentalFences) }
     var reduce by remember { mutableStateOf(settings.detectorReduction) }
@@ -388,6 +391,9 @@ private fun FrameGenerationSettings(settings: AppSettings) {
     }
     if(profile == FrameGenerationQuality.PerformancePlus) Toggle("Fused mobile refinement", fused, supporting = "Experimental: avoids one small FBO pass. Applies next stream.") { fused=it;settings.fusedMobile=it }
     Toggle("Experimental GPU fences", fences, supporting = "Bounded deferred decoder-buffer release. Applies next stream.") { fences=it;settings.experimentalFences=it }
+    if(fences) Toggle("Hybrid buffer retirement", hybrid, supporting = "Keeps synchronous presentation; defers only buffer release. Next stream.") { hybrid=it;settings.hybridRetirement=it }
+    Toggle("Reader handoff", handoff, supporting = "Experimental one-image acquisition mailbox. Next stream.") { handoff=it;settings.readerHandoff=it }
+    Toggle("Stable source clock", stableClock, supporting = "Uses observed frame sequence cadence while preserving missing-frame gaps. Next stream.") { stableClock=it;settings.stableSourceClock=it }
     Toggle("GPU detector reduction", reduce, supporting = "Same-frame statistics instead of full sample readback. Applies next stream.") { reduce=it;settings.detectorReduction=it }
     if(profiling) Toggle("Invasive stage timing", invasive, supporting = "Adds synchronization. Diagnostic runs only; never compare gameplay FPS with this on.") { invasive=it;settings.invasiveProfiling=it }
     if (profile != FrameGenerationQuality.Original) {

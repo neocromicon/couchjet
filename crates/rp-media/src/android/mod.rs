@@ -19,12 +19,13 @@
 
 mod framegen;
 mod gl;
+mod handoff;
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -128,9 +129,23 @@ struct Shared {
     gen_skips: crate::skip::SkipCounters,
     pts: [AtomicU64; IN_FLIGHT],
     lag_us: [AtomicU64; IN_FLIGHT],
+    media_us: [AtomicU64; IN_FLIGHT],
+    transfer: std::sync::Mutex<crate::transfer_ledger::TransferLedger>,
 }
 
 impl Shared {
+    fn observe(&self, pts: u64, stage: crate::transfer_ledger::Stage) {
+        self.transfer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .event(pts, stage, self.us(Instant::now()));
+    }
+    fn media_time(&self, pts: u64) -> Option<u64> {
+        (0..IN_FLIGHT)
+            .find(|&i| self.pts[i].load(std::sync::atomic::Ordering::Acquire) == pts)
+            .map(|i| self.media_us[i].load(Relaxed))
+            .filter(|&t| t != u64::MAX)
+    }
     fn us(&self, t: Instant) -> u64 {
         t.saturating_duration_since(self.epoch).as_micros() as u64
     }
@@ -138,7 +153,7 @@ impl Shared {
     /// `submit` entered → arrival lag for the frame with presentation time `pts`, if still known.
     fn lag(&self, pts: u64) -> Option<u64> {
         (0..IN_FLIGHT)
-            .find(|&i| self.pts[i].load(Relaxed) == pts)
+            .find(|&i| self.pts[i].load(std::sync::atomic::Ordering::Acquire) == pts)
             .map(|i| self.lag_us[i].load(Relaxed))
     }
 }
@@ -176,12 +191,18 @@ impl Session {
         let framegen = generate
             .zip(window)
             .filter(|_| framegen::fits(format))
-            .and_then(|(always, window)| framegen::FrameGen::start(window, format, shared, &stop, always));
+            .and_then(|(always, window)| {
+                framegen::FrameGen::start(window, format, shared, &stop, always)
+            });
         // The drawing thread has the app's window for as long as it runs.
         let through_reader = framegen.is_some();
         let target = framegen.as_ref().map(|f| f.window()).or(window);
         codec
-            .configure(&media_format(mime, format, params), target, MediaCodecDirection::Decoder)
+            .configure(
+                &media_format(mime, format, params),
+                target,
+                MediaCodecDirection::Decoder,
+            )
             .map_err(|e| os("AMediaCodec_configure", e))?;
         codec.start().map_err(|e| os("AMediaCodec_start", e))?;
         let codec = Arc::new(SharedCodec(codec));
@@ -197,9 +218,18 @@ impl Session {
                         drain(&codec.0, &stop, &shared, render, software)
                     }
                 })
-                .map_err(|_| Error::Os { call: "thread spawn", status: -1 })?
+                .map_err(|_| Error::Os {
+                    call: "thread spawn",
+                    status: -1,
+                })?
         };
-        Ok(Self { codec, stop, output: Some(output), name, framegen })
+        Ok(Self {
+            codec,
+            stop,
+            output: Some(output),
+            name,
+            framegen,
+        })
     }
 }
 
@@ -218,7 +248,10 @@ impl Drop for Session {
 }
 
 fn os(call: &'static str, e: MediaError) -> Error {
-    Error::Os { call, status: e.into() }
+    Error::Os {
+        call,
+        status: e.into(),
+    }
 }
 
 fn media_format(mime: &str, format: &VideoFormat, params: &ParamSets) -> MediaFormat {
@@ -240,7 +273,10 @@ fn media_format(mime: &str, format: &VideoFormat, params: &ParamSets) -> MediaFo
     f.set_i32("priority", 0);
     if format.codec.is_hevc() {
         // HEVC: VPS, SPS and PPS together in csd-0.
-        f.set_buffer("csd-0", &with_start(&[&params.vps, &params.sps, &params.pps]));
+        f.set_buffer(
+            "csd-0",
+            &with_start(&[&params.vps, &params.sps, &params.pps]),
+        );
     } else {
         f.set_buffer("csd-0", &with_start(&[&params.sps]));
         f.set_buffer("csd-1", &with_start(&[&params.pps]));
@@ -268,7 +304,9 @@ fn drain(codec: &MediaCodec, stop: &AtomicBool, shared: &Shared, render: bool, s
     let mut dead = false;
     while !stop.load(Relaxed) {
         match codec.dequeue_output_buffer(timeout) {
-            Ok(DequeuedOutputBufferInfoResult::Buffer(b)) if b.info().flags() & FLAG_END_OF_STREAM != 0 => {
+            Ok(DequeuedOutputBufferInfoResult::Buffer(b))
+                if b.info().flags() & FLAG_END_OF_STREAM != 0 =>
+            {
                 // Everything before it is out: show the newest frame, then tell `flush`.
                 if let Some((buf, pts)) = pending.take() {
                     show(codec, shared, buf, pts, render);
@@ -352,17 +390,28 @@ fn show(codec: &MediaCodec, shared: &Shared, buf: OutputBuffer<'_>, pts: u64, re
     let lag = shared.lag(pts).unwrap_or(0);
     if visible {
         Counters::add(&c.presented);
-        Counters::record(&c.last_present_us, &c.present_us_sum, now.saturating_sub(pts));
+        Counters::record(
+            &c.last_present_us,
+            &c.present_us_sum,
+            now.saturating_sub(pts),
+        );
     }
     if visible || !render {
         // Presented, or decoded for a headless sink: `arrival` → now.
-        Counters::record(&c.last_total_us, &c.total_us_sum, now.saturating_sub(pts) + lag);
+        Counters::record(
+            &c.last_total_us,
+            &c.total_us_sum,
+            now.saturating_sub(pts) + lag,
+        );
     }
 }
 
 /// `CLOCK_MONOTONIC` in ns, the clock `releaseOutputBuffer` render times are on.
 fn monotonic_ns() -> i64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: `ts` is a valid out-pointer; CLOCK_MONOTONIC always exists on Android.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     // `time_t` and `c_long` are 32-bit on armeabi-v7a and x86: widen before multiplying.
@@ -382,6 +431,7 @@ pub struct McSink {
     scratch: Vec<u8>,
     input: Vec<u8>,
     slot: usize,
+    source_clock: crate::source_clock::SourceClock,
     /// Generated frames are asked for ([`McSink::set_frame_generation`]).
     framegen: bool,
 }
@@ -419,6 +469,8 @@ impl McSink {
                 gen_skips: crate::skip::SkipCounters::default(),
                 pts: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
                 lag_us: std::array::from_fn(|_| AtomicU64::new(0)),
+                media_us: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
+                transfer: std::sync::Mutex::new(Default::default()),
             }),
             session: None,
             stream: None,
@@ -427,6 +479,7 @@ impl McSink {
             scratch: Vec::new(),
             input: Vec::new(),
             slot: 0,
+            source_clock: Default::default(),
             framegen: false,
         }
     }
@@ -460,7 +513,10 @@ impl McSink {
         self.shared.eos.store(false, Relaxed);
         if let Ok(DequeuedInputBufferResult::Buffer(b)) = codec.dequeue_input_buffer(FLUSH_WAIT) {
             let pts = self.shared.us(Instant::now());
-            if codec.queue_input_buffer(b, 0, 0, pts, FLAG_END_OF_STREAM).is_ok() {
+            if codec
+                .queue_input_buffer(b, 0, 0, pts, FLAG_END_OF_STREAM)
+                .is_ok()
+            {
                 let until = Instant::now() + FLUSH_WAIT;
                 while !self.shared.eos.load(Relaxed) && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(1));
@@ -491,11 +547,23 @@ impl McSink {
     fn open(&self, format: &VideoFormat) -> Result<Session> {
         let failed = &self.shared.framegen_failed;
         let generate = framegen::mode(self.framegen).filter(|_| !failed.load(Relaxed));
-        let s = match Session::new(format, &self.params, self.window.as_ref(), &self.shared, generate) {
+        let s = match Session::new(
+            format,
+            &self.params,
+            self.window.as_ref(),
+            &self.shared,
+            generate,
+        ) {
             // A decoder that will not render into the reader: the window itself, then.
             Err(_) if generate.is_some() => {
                 failed.store(true, Relaxed);
-                Session::new(format, &self.params, self.window.as_ref(), &self.shared, None)?
+                Session::new(
+                    format,
+                    &self.params,
+                    self.window.as_ref(),
+                    &self.shared,
+                    None,
+                )?
             }
             opened => opened?,
         };
@@ -503,24 +571,39 @@ impl McSink {
         Counters::add(&c.sessions);
         c.width.store(format.width.into(), Relaxed);
         c.height.store(format.height.into(), Relaxed);
-        c.pixel_format.store(fourcc(format.pixel_format()).into(), Relaxed);
+        c.pixel_format
+            .store(fourcc(format.pixel_format()).into(), Relaxed);
         Ok(s)
     }
 
     /// Ok(true): a frame was counted (queued or dropped); Ok(false): nothing to decode.
-    fn feed(&mut self, au: &[u8], arrival: Instant, entered: Instant) -> Result<bool> {
+    fn feed(
+        &mut self,
+        au: &[u8],
+        arrival: Instant,
+        entered: Instant,
+        frame_index: u16,
+    ) -> Result<bool> {
         let Some(format) = self.stream else {
             return Err(Error::NotConfigured);
         };
         let shared = Arc::clone(&self.shared);
         let c = &shared.counters;
         // The drawing thread gave up (and asked for an IDR): the session that feeds it goes.
-        if shared.framegen_failed.load(Relaxed) && self.session.as_ref().is_some_and(|s| s.framegen.is_some()) {
+        if shared.framegen_failed.load(Relaxed)
+            && self.session.as_ref().is_some_and(|s| s.framegen.is_some())
+        {
             self.session = None;
             self.need_idr();
         }
         let hevc = format.codec.is_hevc();
-        let info = mf_input_au(hevc, au, &mut self.params, &mut self.scratch, &mut self.input);
+        let info = mf_input_au(
+            hevc,
+            au,
+            &mut self.params,
+            &mut self.scratch,
+            &mut self.input,
+        );
         if info.params_changed {
             match VideoFormat::from_param_sets(format.codec, &self.params) {
                 Ok(new) => {
@@ -564,8 +647,13 @@ impl McSink {
         let pts = shared.us(entered);
         let slot = self.slot % IN_FLIGHT;
         self.slot = self.slot.wrapping_add(1);
-        shared.lag_us[slot].store(entered.saturating_duration_since(arrival).as_micros() as u64, Relaxed);
-        shared.pts[slot].store(pts, Relaxed);
+        shared.lag_us[slot].store(
+            entered.saturating_duration_since(arrival).as_micros() as u64,
+            Relaxed,
+        );
+        let (media, locked) = self.source_clock.stamp(frame_index, shared.us(arrival));
+        shared.media_us[slot].store(if locked { media } else { u64::MAX }, Relaxed);
+        shared.pts[slot].store(pts, std::sync::atomic::Ordering::Release);
         match self.queue(pts, info.irap) {
             Ok(true) => {
                 self.waiting_idr = false;
@@ -606,7 +694,9 @@ impl McSink {
         if dst.len() < self.input.len() {
             // Hand the buffer back empty; the frame cannot be decoded.
             let _ = codec.queue_input_buffer(buf, 0, 0, pts, 0);
-            return Err(Error::Unsupported("access unit larger than the decoder's input buffer"));
+            return Err(Error::Unsupported(
+                "access unit larger than the decoder's input buffer",
+            ));
         }
         for (d, s) in dst.iter_mut().zip(&self.input) {
             d.write(*s);
@@ -641,10 +731,16 @@ impl VideoSink for McSink {
         Ok(format)
     }
 
-    fn submit(&mut self, au: &[u8], _frame_index: u16, _is_idr: Option<bool>, arrival: Instant) -> Result<()> {
+    fn submit(
+        &mut self,
+        au: &[u8],
+        frame_index: u16,
+        _is_idr: Option<bool>,
+        arrival: Instant,
+    ) -> Result<()> {
         crate::frame_quality::received();
         let entered = Instant::now();
-        let result = self.feed(au, arrival, entered);
+        let result = self.feed(au, arrival, entered, frame_index);
         if !matches!(result, Ok(false) | Err(Error::NotConfigured)) {
             let c = &self.shared.counters;
             let took = entered.elapsed().as_micros() as u64;

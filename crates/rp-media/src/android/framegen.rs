@@ -111,19 +111,19 @@ pub(super) fn fits(format: &VideoFormat) -> bool {
 
 /// Wakes the thread when the decoder has rendered a frame.
 #[derive(Default)]
-struct Signal {
+pub(super) struct Signal {
     arrived: Mutex<bool>,
     wake: Condvar,
 }
 
 impl Signal {
-    fn raise(&self) {
+    pub(super) fn raise(&self) {
         *self.arrived.lock().unwrap_or_else(|p| p.into_inner()) = true;
         self.wake.notify_one();
     }
 
     /// Returns when a frame has arrived since the last call, or after `longest`.
-    fn wait(&self, longest: Duration) {
+    pub(super) fn wait(&self, longest: Duration) {
         let mut arrived = self.arrived.lock().unwrap_or_else(|p| p.into_inner());
         if !*arrived {
             arrived = self
@@ -137,7 +137,7 @@ impl Signal {
 }
 
 /// The reader the decoder renders into.
-struct Reader(ImageReader);
+pub(super) struct Reader(pub ImageReader);
 // SAFETY: `AImageReader` takes calls from any thread (AOSP `NdkImageReader.cpp` guards its
 // state with a mutex); the listener it holds is `Send`. Images are acquired on one thread only.
 unsafe impl Send for Reader {}
@@ -154,6 +154,10 @@ pub(super) struct FrameGen {
     /// The session's stop flag.
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    collector: Option<JoinHandle<()>>,
+    callbacks: Arc<Signal>,
+    collector_stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     /// Last: deleted once the thread has given back its images.
     _reader: Arc<Reader>,
 }
@@ -171,6 +175,7 @@ impl FrameGen {
         stop: &Arc<AtomicBool>,
         always: bool,
     ) -> Option<Self> {
+        *shared.transfer.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         let size = (format.width, format.height);
         // GPU-only buffers in the decoder's own format; no CPU access is asked for.
         let mut reader = match ImageReader::new_with_usage(
@@ -191,9 +196,20 @@ impl FrameGen {
             }
         };
         let signal = Arc::new(Signal::default());
+        let callbacks = Arc::new(Signal::default());
         let raised = Arc::clone(&signal);
+        let notify = Arc::clone(&callbacks);
+        let stats = Arc::clone(shared);
         if reader
-            .set_image_listener(Box::new(move |_| raised.raise()))
+            .set_image_listener(Box::new(move |_| {
+                stats
+                    .transfer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .count("reader_callbacks");
+                notify.raise();
+                raised.raise();
+            }))
             .is_err()
         {
             log("frame generation off: no image listener");
@@ -204,6 +220,29 @@ impl FrameGen {
             return None;
         };
         let reader = Arc::new(Reader(reader));
+        let inbox =
+            crate::frame_quality::handoff().then(|| Arc::new(super::handoff::Inbox::default()));
+        let collector_stop = Arc::new(AtomicBool::new(false));
+        let collector = if let Some(inbox) = inbox.as_ref() {
+            let (reader, callbacks, signal, inbox, shared, stop) = (
+                Arc::clone(&reader),
+                Arc::clone(&callbacks),
+                Arc::clone(&signal),
+                Arc::clone(inbox),
+                Arc::clone(shared),
+                Arc::clone(&collector_stop),
+            );
+            match std::thread::Builder::new()
+                .name("rp-media-acquire".into())
+                .spawn(move || {
+                    super::handoff::acquire(&reader, &callbacks, &signal, &inbox, &shared, &stop)
+                }) {
+                Ok(t) => Some(t),
+                Err(_) => return None,
+            }
+        } else {
+            None
+        };
         let (ready, started) = mpsc::sync_channel(1);
         let thread = {
             let (window, reader, signal) =
@@ -223,10 +262,23 @@ impl FrameGen {
                             return;
                         }
                     };
-                    run(gl, &reader.0, &signal, &shared, &stop, always);
+                    run(
+                        gl,
+                        &reader.0,
+                        &signal,
+                        &shared,
+                        &stop,
+                        always,
+                        inbox.as_deref(),
+                    );
                 })
         };
         let Ok(thread) = thread else {
+            collector_stop.store(true, Relaxed);
+            callbacks.raise();
+            if let Some(c) = collector {
+                let _ = c.join();
+            }
             log("frame generation off: could not start its thread");
             return None;
         };
@@ -238,10 +290,19 @@ impl FrameGen {
                     signal,
                     stop: Arc::clone(stop),
                     thread: Some(thread),
+                    collector,
+                    callbacks,
+                    collector_stop,
+                    shared: Arc::clone(shared),
                     _reader: reader,
                 })
             }
             failed => {
+                collector_stop.store(true, Relaxed);
+                callbacks.raise();
+                if let Some(c) = collector {
+                    let _ = c.join();
+                }
                 // The thread is ending (it said why, or it panicked) and lets go of the window
                 // before it does.
                 let _ = thread.join();
@@ -266,9 +327,22 @@ impl FrameGen {
     pub(super) fn stop(&mut self) {
         self.stop.store(true, Relaxed);
         self.signal.raise();
+        self.collector_stop.store(true, Relaxed);
+        self.callbacks.raise();
+        if let Some(collector) = self.collector.take() {
+            let _ = collector.join();
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        crate::frame_quality::pin(
+            "codec_reader_final",
+            self.shared
+                .transfer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(self.shared.us(Instant::now())),
+        );
     }
 }
 
@@ -296,6 +370,7 @@ pub(super) fn drain(codec: &MediaCodec, stop: &AtomicBool, shared: &Shared, soft
             Ok(DequeuedOutputBufferInfoResult::Buffer(b)) => {
                 let now = shared.us(Instant::now());
                 let pts = b.info().presentation_time_us().max(0) as u64;
+                shared.observe(pts, crate::transfer_ledger::Stage::Decoded);
                 Counters::add(&c.decoded);
                 if software {
                     Counters::add(&c.software_decode_samples);
@@ -309,8 +384,27 @@ pub(super) fn drain(codec: &MediaCodec, stop: &AtomicBool, shared: &Shared, soft
                 if !visible {
                     Counters::add(&c.skipped_hidden);
                 }
+                shared.observe(
+                    pts,
+                    if visible {
+                        crate::transfer_ledger::Stage::RenderStart
+                    } else {
+                        crate::transfer_ledger::Stage::Hidden
+                    },
+                );
                 if codec.release_output_buffer(b, visible).is_err() {
+                    if visible {
+                        shared.observe(pts, crate::transfer_ledger::Stage::RenderFailed);
+                    } else {
+                        shared
+                            .transfer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .count("hidden_release_failed");
+                    }
                     Counters::add(&c.decode_errors);
+                } else if visible {
+                    shared.observe(pts, crate::transfer_ledger::Stage::Rendered);
                 }
             }
             Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => {}
@@ -384,7 +478,9 @@ impl Due {
             self.retry = None;
             self.generated = None;
             let id = self.generated_id.take().expect("planned generation id");
-            if ready && self.generated_async { report.life.event(id, "computed"); }
+            if ready && self.generated_async {
+                report.life.event(id, "computed");
+            }
             let c = &shared.counters;
             // A generated frame this late would only delay the real one behind it.
             if now - at > GENERATED_LATE {
@@ -486,17 +582,60 @@ fn show(gl: &mut Gl, shared: &Shared, frame: &Held, at: f64, report: &mut Report
 }
 
 /// The newest image the reader has, and how many older ones it replaced. `None`: nothing new.
-fn newest(reader: &ImageReader, life: &mut crate::lifecycle::Life) -> Option<(Image, u64)> {
+fn newest(
+    reader: &ImageReader,
+    life: &mut crate::lifecycle::Life,
+    shared: &Shared,
+    inbox: Option<&super::handoff::Inbox>,
+) -> Option<(Image, u64)> {
+    if let Some(inbox) = inbox {
+        return inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|image| (image.0, 0));
+    }
     let mut found: Option<(Image, u64)> = None;
     // Each image taken here is given back before the next is asked for, so the reader's limit
     // is never met; the loop ends when the queue is empty.
-    while let Ok(AcquireResult::Image(image)) = reader.acquire_next_image() {
+    loop {
+        let image = match reader.acquire_next_image() {
+            Ok(AcquireResult::Image(image)) => image,
+            Ok(AcquireResult::MaxImagesAcquired) => {
+                shared
+                    .transfer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .count("reader_limit");
+                break;
+            }
+            Ok(AcquireResult::NoBufferAvailable) => break,
+            Err(_) => {
+                shared
+                    .transfer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .count("reader_error");
+                break;
+            }
+        };
+        shared.observe(
+            image.timestamp().unwrap_or(0).max(0) as u64 / 1000,
+            crate::transfer_ledger::Stage::Acquired,
+        );
         life.event(
             image.timestamp().unwrap_or(0).max(0) as u64 / 1000,
             "reader_received",
         );
         let replaced = found.take().map_or(0, |(old, replaced)| {
-            life.event(old.timestamp().unwrap_or(0).max(0) as u64 / 1000, "reader_superseded_source");
+            shared.observe(
+                old.timestamp().unwrap_or(0).max(0) as u64 / 1000,
+                crate::transfer_ledger::Stage::Superseded,
+            );
+            life.event(
+                old.timestamp().unwrap_or(0).max(0) as u64 / 1000,
+                "reader_superseded_source",
+            );
             replaced + 1
         });
         found = Some((image, replaced));
@@ -535,6 +674,7 @@ fn run(
     shared: &Shared,
     stop: &AtomicBool,
     always: bool,
+    inbox: Option<&super::handoff::Inbox>,
 ) {
     // First, so it is dropped after everything else made here.
     let _watch = Watch { shared, stop };
@@ -570,7 +710,7 @@ fn run(
         }
         let now = seconds();
         due.present(&mut gl, shared, &mut report, now, &mut pacer);
-        let Some((image, replaced)) = newest(reader, &mut report.life) else {
+        let Some((image, replaced)) = newest(reader, &mut report.life, shared, inbox) else {
             let until = due
                 .next()
                 .map_or(POLL, |next| Duration::from_secs_f64((next - now).max(0.0)));
@@ -580,17 +720,25 @@ fn run(
         // Replaced before their turn: this thread was busy when they arrived.
         c.dropped_superseded.fetch_add(replaced, Relaxed);
         report.replaced += replaced as u32;
-        report.life.add("reader_acquired", replaced + 1);
+        report.life.add(
+            if inbox.is_some() {
+                "handoff_consumed"
+            } else {
+                "reader_acquired"
+            },
+            replaced + 1,
+        );
         report.life.add("reader_superseded", replaced);
         let source_id = image.timestamp().unwrap_or(0).max(0) as u64 / 1000;
         let Some(frame) = gl.hold(image).map(Rc::new) else {
+            shared.observe(source_id, crate::transfer_ledger::Stage::ImportFailed);
             report.life.event(source_id, "image_import_failed");
             Counters::add(&c.decode_errors);
             continue;
         };
         if !through {
             // Shown first, without a moment's delay; then only looked at.
-            due.cancel(c, &mut report,shared);
+            due.cancel(c, &mut report, shared);
             show(&mut gl, shared, &frame, seconds(), &mut report);
         }
         let looked = Instant::now();
@@ -601,10 +749,16 @@ fn run(
         let at_us = frame
             .pts_us
             .saturating_sub(shared.lag(frame.pts_us).unwrap_or(0));
+        shared.observe(frame.pts_us, crate::transfer_ledger::Stage::Processed);
         report.life.event(frame.pts_us, "reader_processed");
         report.life.add("repeat_detected", u64::from(seen.repeat));
         report.life.add("still_detected", u64::from(seen.still));
         report.life.add("cut_detected", u64::from(seen.cut));
+        let at_us = if crate::frame_quality::stable_clock() {
+            shared.media_time(frame.pts_us).unwrap_or(at_us)
+        } else {
+            at_us
+        };
         let step = pacer.frame(Arrival {
             at_us,
             seen,
@@ -614,7 +768,11 @@ fn run(
         c.framegen_behind.store(pacer.behind(), Relaxed);
         report.repeats += u32::from(step.repeat);
         report.held += u32::from(step.held);
-        if !seen.repeat && let Some(reason)=step.reason{report.life.event(frame.pts_us,reason);}
+        if !seen.repeat
+            && let Some(reason) = step.reason
+        {
+            report.life.event(frame.pts_us, reason);
+        }
         match step.turn {
             Turn::LeftOut => {
                 report.life.event(frame.pts_us, "repeat_suppressed");
@@ -635,7 +793,9 @@ fn run(
                     let took_us = started.elapsed().as_micros() as u64 + looked_us;
                     if made {
                         report.life.event(frame.pts_us, "compute_submitted");
-                        if !gl.async_pipeline() { report.life.event(frame.pts_us, "computed"); }
+                        if !gl.async_pipeline() {
+                            report.life.event(frame.pts_us, "computed");
+                        }
                         report.made(took_us);
                     }
                     if !made {
@@ -672,6 +832,14 @@ fn run(
         through = always || pacer.generating();
         if report.frames.is_multiple_of(30) {
             crate::frame_quality::pin(
+                "codec_reader",
+                shared
+                    .transfer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot(shared.us(Instant::now())),
+            );
+            crate::frame_quality::pin(
                 "lifecycle",
                 format!(
                     "received_au_calls_process_total={} media_submitted_total={} media_decoded_total={} media_hidden_total={}\n{}",
@@ -693,7 +861,24 @@ fn run(
         shared.gen_uncounted.fetch_add(1, Relaxed);
     }
     report.life.finish();
-    crate::frame_quality::pin("media_end",format!("media_end received_process={} submitted={} decoded={} generation_uncounted={}",crate::frame_quality::received_total(),c.submitted.load(Relaxed),c.decoded.load(Relaxed),shared.gen_uncounted.load(Relaxed)));
+    crate::frame_quality::pin(
+        "codec_reader_final",
+        shared
+            .transfer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot(shared.us(Instant::now())),
+    );
+    crate::frame_quality::pin(
+        "media_end",
+        format!(
+            "media_end received_process={} submitted={} decoded={} generation_uncounted={}",
+            crate::frame_quality::received_total(),
+            c.submitted.load(Relaxed),
+            c.decoded.load(Relaxed),
+            shared.gen_uncounted.load(Relaxed)
+        ),
+    );
     crate::frame_quality::pin("lifecycle_final", report.life.snapshot());
     drop((before, due));
     c.framegen_behind.store(false, Relaxed);

@@ -60,7 +60,13 @@ impl Profiler {
         );
         crate::frame_quality::pin(
             "fusion",
-            format!("fused_mobile_refinement={}", crate::frame_quality::fuse()),
+            format!(
+                "fused_mobile_refinement={} stable_source_clock={} reader_handoff={} hybrid_retirement={}",
+                crate::frame_quality::fuse(),
+                crate::frame_quality::stable_clock(),
+                crate::frame_quality::handoff(),
+                crate::frame_quality::hybrid()
+            ),
         );
         let mut api = None;
         if on {

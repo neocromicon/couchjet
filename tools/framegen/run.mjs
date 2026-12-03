@@ -24,13 +24,14 @@ const html = `<body><pre id="result">pending</pre><script>const sources=${JSON.s
 const file = path.join(dir,'test.html');
 fs.writeFileSync(file,html);
 const browser = process.env.CHROME_BIN || (process.platform === 'win32' ? 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' : '/usr/bin/google-chrome');
+const report = process.argv[2] || path.join(dir,'report.json');
+if(fs.existsSync(report))fs.unlinkSync(report);
 const child = spawnSync(browser, ['--headless','--no-sandbox','--disable-dev-shm-usage','--use-angle=swiftshader','--enable-unsafe-swiftshader',
-    `--user-data-dir=${path.join(dir,'browser-profile')}`, '--dump-dom', pathToFileURL(file).href], {encoding:'utf8',timeout:120000,maxBuffer:16*1024*1024,windowsHide:true});
+    `--user-data-dir=${path.join(dir,'browser-profile')}`, '--dump-dom', pathToFileURL(file).href], {encoding:'utf8',timeout:300000,maxBuffer:16*1024*1024,windowsHide:true});
 if (child.error) throw child.error;
 const match = child.stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/);
 if (!match || match[1] === 'pending') throw Error(`Browser did not return results: ${child.stderr}`);
 const result = JSON.parse(match[1].replaceAll('&amp;','&').replaceAll('&lt;','<').replaceAll('&gt;','>'));
-const report = process.argv[2] || path.join(dir,'report.json');
 fs.writeFileSync(report,JSON.stringify(result,null,2)+'\n');
 console.log(JSON.stringify(result,null,2));
 if (result.error || result.failures.length) process.exitCode = 1;

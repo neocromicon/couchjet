@@ -16,7 +16,11 @@ uniform sampler2D coarse;
 // One pixel of this level, in texture coordinates.
 uniform vec2 px;
 in vec2 uv;
-out vec4 flow;
+layout(location=0) out vec4 flow;
+#ifdef MATCH_META
+layout(location=1) out vec4 match_meta;
+vec2 retained;
+#endif
 
 // The block being looked for: 4x4 taps two pixels apart, each between four pixels.
 float block[16];
@@ -58,6 +62,14 @@ vec2 search(sampler2D other, vec2 predicted) {
     float up = cost(other, predicted + vec2(0.0, -1.0));
     float down = cost(other, predicted + vec2(0.0, 1.0));
     float least = here;
+#ifdef MATCH_META
+    float runner=1e9;
+    float bestRaw=min(here,min(min(left,right),min(up,down)));
+    float terms[5]=float[5](here,left,right,up,down);
+    bool used=false;
+    for(int k=0;k<5;k++){if(!used&&terms[k]==bestRaw){used=true;continue;}runner=min(runner,terms[k]);}
+    retained=vec2(bestRaw,max(0.0,runner-bestRaw));
+#endif
     bool centre = true;
     if (left + PENALTY < least) { least = left + PENALTY; best = vec2(-1.0, 0.0); centre = false; }
     if (right + PENALTY < least) { least = right + PENALTY; best = vec2(1.0, 0.0); centre = false; }
@@ -97,7 +109,13 @@ void main() {
 #endif
     take(earlier);
     vec2 forward = search(later, predicted.xy);
+#ifdef MATCH_META
+    vec2 forwardMeta=retained;
+#endif
     take(later);
     vec2 backward = search(earlier, predicted.zw);
+#ifdef MATCH_META
+    match_meta=clamp(vec4(forwardMeta,retained)*vec4(8,16,8,16),0.0,1.0);
+#endif
     flow = (vec4(forward, backward) * FLOW_SCALE + FLOW_ZERO) / 255.0;
 }

@@ -418,6 +418,7 @@ class StreamActivity : ComponentActivity() {
         )
         rumbleOn = settings.haptics
         gamepads.setMap(settings.buttonMap)
+        NativeWindow.frameGenerationResearch(settings.stableSourceClock, settings.readerHandoff, settings.hybridRetirement)
         NativeWindow.frameGenerationPipeline(settings.experimentalFences, settings.detectorReduction, settings.invasiveProfiling, settings.fusedMobile)
         NativeWindow.frameGenerationAutoLoad(settings.frameGenerationAutoLoad)
         NativeWindow.frameGenerationProfiling(settings.frameGenerationProfiling)

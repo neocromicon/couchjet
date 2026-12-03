@@ -277,8 +277,12 @@ impl Quality {
     fn new(config: Config, sizes: motion::Sizes) -> Result<Self, String> {
         let marker = "// quality.glsl is inserted here by the host.";
         let analysis = ANALYZE.replace(marker, QUALITY_COMMON);
-        let reconstruction = (if config.profile == 4 {
-            include_str!("shaders/mobile.frag")
+        let reconstruction = (if config.profile >= 4 {
+            if config.profile == 5 {
+                include_str!("shaders/adaptive_mobile.frag")
+            } else {
+                include_str!("shaders/mobile.frag")
+            }
         } else {
             ADAPTIVE
         })
@@ -286,7 +290,7 @@ impl Quality {
         let mut defines = String::from(match config.profile {
             1 => "#define PERFORMANCE\n",
             3 => "#define QUALITY\n",
-            4 => "#define PERFORMANCE\n",
+            4 | 5 => "#define PERFORMANCE\n",
             _ => "",
         });
         for (bit, name) in [
@@ -313,9 +317,17 @@ impl Quality {
             )?,
             filter: Program::new(
                 "filter.frag",
-                &defines,
-                if config.profile == 4 {
-                    include_str!("shaders/mobile_filter.frag")
+                &if config.profile == 5 {
+                    format!("{defines}#define CACHED_ALL\n")
+                } else {
+                    defines.clone()
+                },
+                if config.profile >= 4 {
+                    if config.profile == 5 {
+                        include_str!("shaders/adaptive_filter.frag")
+                    } else {
+                        include_str!("shaders/mobile_filter.frag")
+                    }
                 } else {
                     include_str!("shaders/filter.frag")
                 },
@@ -387,6 +399,7 @@ impl Drop for Egl {
         // SAFETY: handles this object made on this display, each destroyed once. The display
         // itself is the process's, shared with the app's own drawing, and stays initialised.
         unsafe {
+            glFinish();
             eglMakeCurrent(
                 self.display,
                 ptr::null_mut(),
@@ -580,7 +593,7 @@ impl Drop for Held {
         // Whatever was drawn from the buffer is finished before it goes back to the decoder;
         // the image is destroyed before the `AImage` it was made from.
         let start = self.profiler.stamp();
-        if self.retirement.enabled.get() {
+        if self.retirement.enabled.get() || self.retirement.fault.get() {
             if let Some(image) = self._image.take() {
                 self.retirement
                     .retire(self.texture, self.egl_image, self.display, image);
@@ -615,6 +628,8 @@ pub(super) struct Gl {
     /// Luma levels for two frames, and the serial of the frame each set was made from.
     levels: [[Target; LEVELS]; 2],
     level_of: [u64; 2],
+    luma_hits: u64,
+    luma_builds: u64,
     /// Vectors of each level, finest first, and the finest ones smoothed.
     flow: [Target; LEVELS],
     smooth: Target,
@@ -874,6 +889,8 @@ impl Gl {
             sampled,
             levels,
             level_of: [0; 2],
+            luma_hits: 0,
+            luma_builds: 0,
             flow,
             smooth,
             quality,
@@ -1150,14 +1167,16 @@ impl Gl {
     }
 
     pub(super) fn async_pipeline(&self) -> bool {
-        self.retirement.enabled.get()
+        self.retirement.enabled.get() && !crate::frame_quality::hybrid()
     }
     pub(super) fn completion_cost_us(&mut self) -> Option<u64> {
         let cost = self
             .completion_started
             .take()
             .map(|t| t.elapsed().as_micros() as u64);
-        if let Some(cost) = cost && self.auto_load {
+        if let Some(cost) = cost
+            && self.auto_load
+        {
             self.load.update(cost as f64 / 1000.0);
         }
         cost
@@ -1196,7 +1215,18 @@ impl Gl {
             .iter()
             .position(|serial| *serial == frame.serial)
         {
+            self.luma_hits += 1;
             return set;
+        }
+        self.luma_builds += 1;
+        if self.luma_builds.is_multiple_of(30) {
+            crate::frame_quality::pin(
+                "luma_cache",
+                format!(
+                    "luma_pyramid builds={} cache_hits={} by_image_serial; detector point samples and matcher area averages intentionally distinct",
+                    self.luma_builds, self.luma_hits
+                ),
+            );
         }
         let set = if spare == Some(0) { 1 } else { 0 };
         self.level_of[set] = frame.serial;
@@ -1274,7 +1304,7 @@ impl Gl {
         let finish = self.profiler.stamp();
         // SAFETY: the context is current.
         let error = unsafe {
-            if self.retirement.enabled.get() {
+            if self.retirement.enabled.get() && !crate::frame_quality::hybrid() {
                 if !self.completion.is_null() {
                     glDeleteSync(self.completion);
                 }
@@ -1344,8 +1374,8 @@ impl Gl {
         q.filter.set(
             c"refine_enabled",
             &[
-                if q.config.profile == 4
-                    && crate::frame_quality::fuse()
+                if (q.config.profile == 5
+                    || (q.config.profile == 4 && crate::frame_quality::fuse()))
                     && !(self.auto_load && self.load.reduced())
                 {
                     1.0
@@ -1363,11 +1393,10 @@ impl Gl {
         bind(4, GL_TEXTURE_EXTERNAL_OES, later.texture);
         self.draw(Some(&self.smooth));
         self.profiler.end();
-        let vectors = if let Some(refine) = q
-            .refine
-            .as_ref()
-            .filter(|_| !(self.auto_load && self.load.reduced()))
-        {
+        let vectors = if let Some(refine) = q.refine.as_ref().filter(|_| {
+            !(self.auto_load && self.load.reduced()
+                || q.config.profile == 4 && crate::frame_quality::fuse())
+        }) {
             self.profiler.begin(5);
             refine.select();
             refine.set(c"flip", &[0.0]);
@@ -1570,7 +1599,9 @@ impl Gl {
                 )
             };
             if ok == 0 || at[0] != -2 {
-                if self.display_trace.len() == 32 { self.display_trace.pop_front(); }
+                if self.display_trace.len() == 32 {
+                    self.display_trace.pop_front();
+                }
                 self.display_trace.push_back(format!("egl_id={id} source={source_id} generated={generated} requested_s={target:.6} display_ns={} query_ok={}", at[0], ok != 0));
             }
             if ok == 0 {
@@ -1604,7 +1635,14 @@ impl Gl {
             }
         }
         self.frame_ids = pending;
-        crate::frame_quality::pin("compositor_trace", self.display_trace.iter().cloned().collect::<Vec<_>>().join("\n"));
+        crate::frame_quality::pin(
+            "compositor_trace",
+            self.display_trace
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         let summary = |v: &[f64]| {
             if v.is_empty() {
                 return "unavailable".into();
