@@ -347,6 +347,7 @@ struct Due {
     generated: Option<f64>,
     retry: Option<f64>,
     generated_id: Option<u64>,
+    generated_async: bool,
     real: Option<(Rc<Held>, f64)>,
 }
 
@@ -383,6 +384,7 @@ impl Due {
             self.retry = None;
             self.generated = None;
             let id = self.generated_id.take().expect("planned generation id");
+            if ready && self.generated_async { report.life.event(id, "computed"); }
             let c = &shared.counters;
             // A generated frame this late would only delay the real one behind it.
             if now - at > GENERATED_LATE {
@@ -397,7 +399,7 @@ impl Due {
                         "slot_expired_gpu_pending"
                     },
                 );
-            } else if shared.presenting.load(Relaxed) && gl.swap(at, true) {
+            } else if shared.presenting.load(Relaxed) && gl.swap(at, true, id) {
                 Counters::add(&c.presented);
                 Counters::add(&c.generated);
                 report.life.terminal(id, "egl_generated");
@@ -465,7 +467,7 @@ fn show(gl: &mut Gl, shared: &Shared, frame: &Held, at: f64, report: &mut Report
         return;
     }
     gl.blit(frame);
-    if !gl.swap(at, false) {
+    if !gl.swap(at, false, frame.pts_us) {
         // The window is gone, or would not take the frame.
         report.life.event(frame.pts_us, "egl_real_failed");
         Counters::add(&c.dropped_no_drawable);
@@ -493,7 +495,10 @@ fn newest(reader: &ImageReader, life: &mut crate::lifecycle::Life) -> Option<(Im
             image.timestamp().unwrap_or(0).max(0) as u64 / 1000,
             "reader_received",
         );
-        let replaced = found.take().map_or(0, |(_, replaced)| replaced + 1);
+        let replaced = found.take().map_or(0, |(old, replaced)| {
+            life.event(old.timestamp().unwrap_or(0).max(0) as u64 / 1000, "reader_superseded_source");
+            replaced + 1
+        });
         found = Some((image, replaced));
     }
     found
@@ -629,7 +634,8 @@ fn run(
                     // The look for a repeat counts: it is time this frame's turn took.
                     let took_us = started.elapsed().as_micros() as u64 + looked_us;
                     if made {
-                        report.life.event(frame.pts_us, "computed");
+                        report.life.event(frame.pts_us, "compute_submitted");
+                        if !gl.async_pipeline() { report.life.event(frame.pts_us, "computed"); }
                         report.made(took_us);
                     }
                     if !made {
@@ -653,6 +659,7 @@ fn run(
                 if made {
                     if due.generated.is_some() {
                         due.generated_id = Some(frame.pts_us);
+                        due.generated_async = gl.async_pipeline();
                     } else {
                         shared.gen_uncounted.fetch_add(1, Relaxed);
                         report.life.terminal(frame.pts_us, "scheduler_no_room");

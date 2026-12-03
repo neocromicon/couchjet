@@ -637,7 +637,8 @@ pub(super) struct Gl {
     swap_failures: u32,
     presentation_time: bool,
     frame_times: Option<FrameTimes>,
-    frame_ids: VecDeque<(u64, f64, bool)>,
+    frame_ids: VecDeque<(u64, f64, bool, u64)>,
+    display_trace: VecDeque<String>,
     compositor_real: u64,
     compositor_generated: u64,
     compositor_invalid: u64,
@@ -906,6 +907,7 @@ impl Gl {
             presentation_time: has("EGL_ANDROID_presentation_time"),
             frame_times,
             frame_ids: VecDeque::with_capacity(64),
+            display_trace: VecDeque::with_capacity(32),
             compositor_real: 0,
             compositor_generated: 0,
             compositor_invalid: 0,
@@ -1487,7 +1489,7 @@ impl Gl {
 
     /// Hands the back buffer to the compositor, to be shown at `at` (seconds on
     /// `CLOCK_MONOTONIC`) where the device takes a time. False when the window refused it.
-    pub(super) fn swap(&mut self, at: f64, generated: bool) -> bool {
+    pub(super) fn swap(&mut self, at: f64, generated: bool, source_id: u64) -> bool {
         self.poll_compositor();
         let start = self.profiler.stamp();
         let (display, surface) = (self.egl.display, self.egl.surface);
@@ -1501,7 +1503,7 @@ impl Gl {
                         self.frame_ids.pop_front();
                         self.compositor_expired += 1;
                     }
-                    self.frame_ids.push_back((id, at, generated));
+                    self.frame_ids.push_back((id, at, generated, source_id));
                 }
             }
             if self.presentation_time {
@@ -1554,7 +1556,7 @@ impl Gl {
             return;
         };
         let mut pending = VecDeque::new();
-        while let Some((id, target, generated)) = self.frame_ids.pop_front() {
+        while let Some((id, target, generated, source_id)) = self.frame_ids.pop_front() {
             let mut at = [-2i64];
             let names = [EGL_DISPLAY_PRESENT_TIME_ANDROID];
             let ok = unsafe {
@@ -1567,6 +1569,10 @@ impl Gl {
                     at.as_mut_ptr(),
                 )
             };
+            if ok == 0 || at[0] != -2 {
+                if self.display_trace.len() == 32 { self.display_trace.pop_front(); }
+                self.display_trace.push_back(format!("egl_id={id} source={source_id} generated={generated} requested_s={target:.6} display_ns={} query_ok={}", at[0], ok != 0));
+            }
             if ok == 0 {
                 self.compositor_expired += 1;
                 let error = unsafe { eglGetError() };
@@ -1574,7 +1580,7 @@ impl Gl {
                     self.timestamp_supported = false;
                 }
             } else if at[0] == -2 {
-                pending.push_back((id, target, generated));
+                pending.push_back((id, target, generated, source_id));
             } else if at[0] < 0 {
                 self.compositor_invalid += 1;
             } else {
@@ -1598,6 +1604,7 @@ impl Gl {
             }
         }
         self.frame_ids = pending;
+        crate::frame_quality::pin("compositor_trace", self.display_trace.iter().cloned().collect::<Vec<_>>().join("\n"));
         let summary = |v: &[f64]| {
             if v.is_empty() {
                 return "unavailable".into();
