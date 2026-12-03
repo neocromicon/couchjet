@@ -1155,10 +1155,8 @@ impl Gl {
             .completion_started
             .take()
             .map(|t| t.elapsed().as_micros() as u64);
-        if let Some(cost) = cost {
-            if self.auto_load {
-                self.load.update(cost as f64 / 1000.0);
-            }
+        if let Some(cost) = cost && self.auto_load {
+            self.load.update(cost as f64 / 1000.0);
         }
         cost
     }

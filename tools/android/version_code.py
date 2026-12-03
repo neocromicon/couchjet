@@ -11,7 +11,9 @@ def api(route, method='GET', data=None):
         with urllib.request.urlopen(req) as r: return json.load(r)
     except urllib.error.HTTPError as e:
         if e.code == 404 and method == 'GET': return None
-        raise RuntimeError(f'version allocator HTTP {e.code}') from None
+        try: reason = json.loads(e.read()).get('message', 'unknown API failure')
+        except Exception: reason = 'unknown API failure'
+        raise RuntimeError(f'version allocator HTTP {e.code}: {reason}') from None
 ref = api('/git/ref/tags/android-version-counter')
 parent = ref['object']['sha'] if ref else os.environ['GITHUB_SHA']
 commit = api('/git/commits/' + parent)
