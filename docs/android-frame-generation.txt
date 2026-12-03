@@ -1,0 +1,427 @@
+Couchjet – Android Frame Generation: Implementierungs- und Prüfbericht
+Stand: 3. Dezember 2026
+Repository: https://github.com/neocromicon/couchjet
+Basis: 37be67f6dac12873cfbc481aa29558fda633a0e2
+Entwicklungsbranch: feat/android-adaptive-frame-generation
+
+Ergebnis
+
+Alle vier Qualitätsbereiche sind im Android-GPU-Pfad implementiert: Disocclusion
+Detection, Confidence Masking, Edge-aware Interpolation und adaptive Rekonstruktion.
+Android bietet Original, Performance, Balanced und Quality sowie unabhängige
+Schalter und Debug-Ansichten. Original bleibt Vorgabe und unveränderte algorithmische
+Referenz. Die neuen Profile sind ausdrücklich auszuwählen.
+
+Die synthetischen Tests führen die produktiven Shader aus. Sie zeigen für die sechs
+getesteten bewegten Szenen einen niedrigeren mittleren absoluten RGB-Fehler als
+Original. Das ist kein Nachweis für PS5-Spielmaterial, Mali-Leistung, 60-FPS-Stabilität,
+Energiebedarf oder Eingabelatenz. Diese Punkte benötigen Messungen am Pixel 7 Pro.
+
+1. Bestandsaufnahme
+
+AMediaCodec dekodiert ohne Frame Generation direkt in das ANativeWindow. Mit
+Smoother motion wird ein AImageReader im PRIVATE-Format mit GPU_SAMPLED_IMAGE
+verwendet. AHardwareBuffer werden als EGLImage importiert und als externe
+OES-Texturen gelesen; der Treiber übernimmt die YUV-RGB-Konvertierung. Es gibt keine
+CPU-Kopie der vollständigen Farbbilder und keine Decoder-Bewegungsvektoren.
+
+Die Verarbeitung erfolgt auf einem eigenen Thread mit einem OpenGL-ES-3.0-Kontext.
+Eine Luma-Pyramide enthält bei 1080p 480x270, 240x135 und 120x68 Pixel. Die
+Blockvektorgrößen sind 120x68, 60x34 und 30x17. Block Matching berechnet beide
+Richtungen gemeinsam in RGBA8. Vektoren haben Viertelpixelgenauigkeit auf der
+jeweiligen Luma-Stufe. Der grobe Suchradius beträgt drei Pixel; feinere Stufen
+verfeinern die Vorhersage. Die feinste Suche untersucht ein Kreuz.
+
+Original filtert jede der vier Vektorkomponenten mit einem 3x3-Median und liest das
+Ergebnis bilinear. Das Vollauflösungsbild entsteht aus zwei halben Warps. Stillstand,
+Vektorsummen am gleichen Bildort und Luma-Abweichung der rekonstruierten Farben
+steuern die lokale Übernahme des späteren Originalbildes.
+
+Detector erkennt Wiederholungen, Stillstand und harte Schnitte aus jedem vierten
+Luma-Pixel in beiden Dimensionen. Dazu existiert bereits ein synchroner glReadPixels
+mit ungefähr 130.000 Luma-Samples bei 1080p. Dieser algorithmische Readback wurde
+beibehalten. Die neue Diagnostik fügt bei Debug=Off keine Readbacks hinzu.
+
+Pacer erkennt 30-FPS-Spiele auch in einem 60-FPS-Stream mit Wiederholungen, unterdrückt
+die Wiederholungen und plant echte und generierte Bilder auf Präsentationsslots.
+Er interpoliert nicht über erkannte Schnitte, Stillstände oder zu große Zeitlücken.
+Überlast führt zu einer Pause mit späterem Wiederholungsversuch. EGL-Präsentations-
+zeitpunkte und optionale Android-Compositor-Timestamps liefern die Displayphase.
+Ein erfolgreicher Swap ist keine Garantie, dass der Compositor das Bild tatsächlich
+zeigt. Zu spät kommende generierte Bilder werden verworfen.
+
+Bestehende Synchronisation umfasst glFinish nach der Interpolation und vor der
+Freigabe importierter Decoderbilder sowie den Detector-Readback. Diese Punkte sind
+potenzielle Kosten, wurden aber für die funktionierende Decoderbuffer-Lebensdauer
+nicht entfernt. Die Erweiterung erzeugt im normalen Betrieb keinen weiteren
+expliziten Synchronisationspunkt.
+
+Unterstützt werden weiter 8-Bit-SDR und höchstens 1920x1080. HDR, 10 Bit und größere
+Streams bleiben beim direkten Decoderpfad. Benötigt werden die bereits verwendeten
+EGL-/OES-Importfunktionen; keine NVIDIA-, Adreno- oder proprietäre Interpolations-API.
+
+2. Wahrscheinliche Ursachen der beobachteten Artefakte
+
+Die vorhandene bidirektionale Suche ist noch keine transportierte Konsistenzprüfung:
+F(x)+B(x) vergleicht bei Objektbewegung unterschiedliche Oberflächen. Richtig ist
+der Vergleich mit B(x+F(x)). Es fehlen getrennte Zuverlässigkeiten der beiden Quellen.
+
+Die bewegungsführenden Hilfsbilder sind stark verkleinert. Einzelne Zaunstäbe und
+farbige Details können darin verschwinden. Repetitive Muster haben mehrere ähnlich
+gute Treffer. Die Kreuzsuche kann Fehler in beiden Koordinaten zurücklassen.
+
+Komponentenmedian und bilineare Vektorinterpolation können Vektoren verschiedener
+Objekte kombinieren. Die frühere Luma-Prüfung übersieht chromatische Unterschiede.
+Ein einfacher Wechsel zwischen Halb-Warp und spätem Originalbild erzeugt an solchen
+Grenzen wechselnde Positionen, Doppelkonturen oder Geisterbilder.
+
+Das sind aus dem Quellcode und synthetischen Gegenbeispielen abgeleitete Ursachen.
+Ein direkter Vergleich der internen Verfahren von PXPlay ist nicht möglich und
+wurde nicht behauptet oder durch fremden proprietären Code ersetzt.
+
+3. Architektur
+
+Original:
+  MediaCodec -> AImageReader -> EGL/OES-Quellen
+                               |
+                               +-> Detector -> Pacer
+                               +-> Luma-Pyramiden -> bidirektionales Block Matching
+                                                      -> Komponentenmedian
+                                                      -> bilinearer Halb-Warp
+                                                      -> EGL-Präsentation
+
+Neue Profile:
+  Dieselben Quellen, Detector, Pacer, Pyramiden und Matcher
+           -> RGB-gestützte, kantengeführte Vektorauswahl / Verfeinerung
+           -> gemeinsamer Analysepass mit transportierter Konsistenz
+                  <-> zwei kleine, abwechselnde Zuverlässigkeitsmasken
+           -> kantengeführter Invers-Warp in voller Streamauflösung
+                  -> Quellen gewichten / einseitig rekonstruieren
+                  -> lokale unsichere Bereiche vorsichtig übernehmen
+           -> dieselben Präsentationsslots
+
+Der neue Filter ersetzt den bisherigen Median-Pass. Die adaptive Rekonstruktion
+ersetzt den bisherigen Warp-Pass. Zusätzlich kommt genau ein GPU-Analysepass hinzu,
+nicht vier unabhängige Vollbild-Nachbearbeitungen. Der vorhandene smooth-Buffer wird
+für die gefilterten Vektoren wiederverwendet. Es entsteht kein neues vollaufgelöstes
+RGB-Zwischenbild. Bei Debug wird zusätzlich selten auf dem bestehenden Detector-
+Target eine Stichprobe der Rekonstruktionsentscheidung gerendert.
+
+4. Implementierungsdetails
+
+A. Disocclusion Detection
+Der Analysepass prüft jede Richtung im eigenen Quellraum. Er transportiert einen
+Vektor zur Korrespondenz und liest dort den inversen Vektor. Round-trip-Fehler,
+Bewegungsgröße und Verlassen des Bildes bilden eine weiche Sichtbarkeitsbewertung.
+Forward- und Backward-Zuverlässigkeit bleiben getrennt. Bei der Rekonstruktion
+werden sie am jeweiligen rückprojizierten Quellort gelesen. Verdeckungen und neu
+sichtbare Bereiche können dadurch unterschiedliche Quellgewichte erhalten.
+
+Die Maske ist eine Korrespondenz-/Sichtbarkeitsschätzung ohne Tiefe oder echte
+Objektsegmente; sie ist keine garantierte geometrische Occlusion-Wahrheit.
+
+B. Confidence Masking
+Die lokale Bewertung kombiniert kompensierte Luma-Abweichung, alternative Treffer
+entlang beider Achsen, Nachbarvektor-Konsistenz und die optional zugeschaltete
+Sichtbarkeit. Die Alternativen erkennen Mehrdeutigkeit näherungsweise; sie sind
+keine vollständige zweitbeste globale Suche. Im Vollauflösungspass kommt die größte
+RGB-Kanalabweichung hinzu, damit auch feine farbige Strukturen geprüft werden.
+
+Die vorherige Zuverlässigkeit wird im Quellraum weiterverwendet. Neue Fehler senken
+die Maske sofort; Vertrauen kehrt gedämpft zurück. History kann einen neuen Fehler
+nicht durch altes hohes Vertrauen verdecken. Schnitte, Stillstand und unpassende
+Zeitabstände machen die History ungültig. Es gibt weiche Gewichtsfunktionen statt
+harter binärer Maskenkanten. Vollständige Flackerfreiheit ist noch nicht auf realem
+Spielmaterial nachgewiesen.
+
+C. Edge-aware Interpolation
+Ein kleiner Vektorfilter wählt vollständige Vektorkandidaten aus der Nachbarschaft
+anhand von RGB-Patchfehler und robustem, luma-/kantengeführtem Nachbarschaftssupport.
+Eine gemeinsame x/y-Verfeinerung korrigiert die Einschränkung der Kreuzsuche.
+Performance nutzt vier RGB-Taps, Balanced und Quality sechzehn.
+
+Die Rekonstruktion verwendet keine unkontrollierte bilineare Interpolation der
+Vektortextur. Performance liest direkt den durch den RGB-/Kantenfilter gewählten
+Donorvektor: ein Flow-Zugriff pro Abfrage und keine Mischung über Blockgrenzen.
+Balanced und Quality gewichten vier benachbarte Vektoren räumlich und photometrisch.
+Die Invers-Warp-Zuordnung wird am geschätzten Quellort korrigiert.
+Balanced und Quality prüfen zusätzlich native RGB-Gradienten in beiden Richtungen.
+Die nativen Farbbilder bleiben in voller Auflösung; es wird kein Vollbild-Weichzeichner
+eingeführt. Nicht mehr vorhandene Details im komprimierten Stream sind nicht
+wiederherstellbar.
+
+D. Adaptive Frame Generation
+Zuverlässige Korrespondenzen erhalten einen gewichteten zweiseitigen Warp. Bei
+Asymmetrie wird die verlässlichere einseitige Rekonstruktion bevorzugt. Kanten und
+Farbkonflikte verstärken diese Auswahl. Sind beide Quellen unzureichend gestützt,
+erfolgt eine weiche lokale Übernahme aus dem späteren Quellbild. Das ist kein
+pauschaler Ersatz aller Zwischenbilder durch Duplikate.
+
+Quality versucht eine weitere Invers-Warp-Iteration und übernimmt sie nur, wenn
+die RGB-Übereinstimmung besser ist. Tests zeigten, dass eine unbedingte zusätzliche
+Iteration an unstetigen Vektorfeldern divergieren kann; deshalb die Rücknahmeprüfung.
+
+Szenenwechsel werden weiterhin vor dem Interpolationsaufruf durch Detector/Pacer
+behandelt. Ein neues Qualitätsprogramm, das nicht kompiliert oder allokiert werden
+kann, fällt auf Original zurück. Ein Laufzeit-GL-Fehler verwirft das betroffene
+Zwischenbild und versucht auf dem nächsten Paar Original. Erst ein Fehler auch dort
+deaktiviert die Interpolation wie bisher. Fehler des Import-/Präsentationspfads
+nutzen weiterhin den vorhandenen Decoder-Neustartmechanismus.
+
+5. Profile, Speicher und Einstellungen
+
+Profil       Analyse bei 1080p  Zusätzliche Maskenbytes  Filter / Rekonstruktion
+Original     keine             0                       bisheriger Median und Warp
+Performance  120x68            65.280                  4-Tap-RGB, direkter Donor, kleine Maske
+Balanced     240x135           259.200                 16-Tap-RGB, native Gradienten
+Quality      480x270           1.036.800               feinste Maske, geprüfte Zusatziteration
+
+Die Bytezahlen betreffen zwei RGBA8-Masken und schließen Treiber-/FBO-Overhead aus.
+Die Profile haben reale Unterschiede bei Texturzugriffen, Analyseauflösung und
+Rekonstruktionsarbeit. Quality muss dennoch nicht jede Szene besser als Performance
+rekonstruieren; die Messwerte unten zeigen solche Gegenbeispiele.
+
+Android: Settings -> Picture -> Smoother motion -> Frame generation quality.
+Advanced frame generation enthält die vier einzelnen Schalter, Motion consistency,
+Color tolerance und die Debug-Ansichten. Änderungen gelten beim nächsten Stream.
+Die Stream-Quality-Einstellung Sharpest bleibt davon unabhängig.
+
+Vorgaben für neue Profile: alle vier Verbesserungen aktiv, Konsistenzschwelle 1,5
+Pixel der feinsten Luma-Stufe, Farb-/Photometrieschwelle ungefähr 0,12. Der native
+Konfigurationskanal quantisiert letztere auf 31/255. Eingaben werden begrenzt und
+NaN/Infinity abgefangen. Einstellungen werden atomar und ohne Per-Frame-Lock gelesen.
+Die Android-spezifische JNI-Erweiterung ändert die gemeinsame UniFFI-/Swift-Schnittstelle
+nicht. PSN-Registrierung, Netzwerk, Audio und Controller bleiben unverändert.
+
+6. Diagnostik und ihre Aussagegrenzen
+
+Logcat-Tag rp-media:
+- input_fps: aus den vom Reader verarbeiteten bzw. ersetzten Quellbildern.
+- unique_observed_fps: nicht als Wiederholung erkannte, tatsächlich beobachtete Bilder;
+  unbekannte Inhalte schon verworfener Quellbilder können nicht klassifiziert werden.
+- generated_submitted_fps: erfolgreich an EGL übergebene generierte Bilder.
+- generated_computed: Shader-Interpolationen, getrennt von erfolgreichen Swaps.
+  Das zählt den Entstehungspfad, nicht einen CPU-seitigen Vollbild-Identitätstest.
+  Bei komplett unsicherem Material kann die lokale Strategie große Teile bis hin
+  zum gesamten Bild aus einer Quelle übernehmen; das wird nicht als nachgewiesene
+  neue Bildinformation ausgegeben. Die synthetischen Bewegungstests prüfen die
+  tatsächliche Abweichung vom duplizierten Quellbild ausdrücklich.
+- repeats / repeats_not_shown: erkannte Wiederholungen und deren Unterdrückung.
+- generated_discarded / source_superseded: verworfene Zwischenbilder bzw. Quellen.
+- cuts / stills: erkannte Schnitte und Stillstände.
+- slot_submission_abs_mean_us / max_us: Abweichung der CPU-seitig beobachteten
+  Swap-Übergabe vom geplanten Slot, keine echte Scanout-/Glass-to-glass-Messung.
+- bestehende Gesamtzeit pro generiertem Bild einschließlich Detector und GPU-Warten,
+  Überlastpausen, verspätete Bilder und ausgelassene Slots.
+
+Nur bei explizit aktiviertem Debug-Modus, jede 120. Interpolation:
+- unsicherer Anteil und weiche Occlusion-/Disocclusion-Bewertung aus der Analysemaske;
+- Anteil möglicher Fallback-Kandidaten;
+- zusätzlich Stichprobe der tatsächlich im Rekonstruktionsshader gewählten lokalen
+  Fallback-Stärke und Anteil mit mehr als halber Fallback-Stärke;
+- analysis_queue_readback_ms einschließlich vorheriger GPU-Arbeit und Readback.
+
+Dieser letzte Zeitwert ist ausdrücklich keine isolierte GPU-Zeit der Verbesserung.
+Eine solche wurde nicht gemessen. Die Fallback-Flächen sind Stichprobenschätzungen,
+keine exakten Vollbild-Pixelzählungen. Normale Diagnosezähler verwenden keine neuen
+Pixel-Readbacks. Bereits vorhandene Detector-Readbacks und glFinish bleiben bestehen.
+Bei Debug sind zusätzliche Arbeit und Synchronisation beabsichtigt; Debug eignet
+sich deshalb nicht zur repräsentativen Performancebeurteilung.
+
+Debug-Ansichten: Bewegungsvektoren, Konfidenz je Quelle/Übereinstimmung, Kanten,
+Occlusion/Disocclusion und tatsächlich angewendete adaptive Fallback-Stärke. Sie
+erscheinen auf den generierten Bildern; die echten Quellbilder werden normal gezeigt.
+
+7. Tests und Messmethode
+
+cargo test -p rp-media --lib --locked: 106 Tests bestanden, einschließlich bestehender
+Bewegungs-, Detector-, Schnitt-, Stillstands-, Pacing-, Überlast- und Formatprüfungen
+sowie neuer Profil-/JNI-Eingabevalidierung.
+
+cargo check und cargo clippy -p rp-media --target aarch64-linux-android --locked
+mit -D warnings: lokal erfolgreich. Vollständige rp-ffi-Crosskompilierung benötigt
+das Android-NDK; der erste lokale Versuch konnte dessen Clang nicht finden.
+
+node tools/framegen/run.mjs: produktive GL-Shader unter WebGL2/ANGLE mit SwiftShader
+ausgeführt. Nur externe Decoder-Sampler werden für RGB-Testtexturen in sampler2D
+umgeschrieben. Pyramiden-, Matching-, Original-, Filter-, Analyse- und Rekonstruktions-
+Shader werden tatsächlich kompiliert und ausgeführt; keine CPU-Nachbildung des
+Qualitätsalgorithmus ersetzt sie. Native EGL-/AHardwareBuffer-Importe sind damit
+nicht getestet. Der Harness verwendet kleine 256x144-Bilder, um viele Fälle schnell
+und deterministisch auszuführen. Er ist kein 1080p-Performancebenchmark.
+
+Kontinuierliche Szenenfunktionen liefern Endpunkte und ein echtes Bild bei t=0,5.
+Getestet werden Kameraschwenk, dünne bewegte Linie, Gitter mit eigener Geschwindigkeit,
+repetitive Strukturen, überlagerte Objekte, Freilegung von Hintergrund, Richtungswechsel,
+Stillstand und harter Schnitt. Für die sechs bewegten rekonstruierbaren Szenen muss
+jedes neue Profil den Originalfehler unterschreiten (1 % numerische Toleranz) und
+sich vom späteren Quellbild unterscheiden. Der Schwenk muss zudem besser als
+Duplikation sein. Statische Bilder dürfen höchstens einen RGB-Bytewert abweichen.
+
+Alle Debug-Varianten und Einzel-Abschaltungen werden ausgeführt. Zusätzliche Tests
+prüfen, dass History keine neue Konfidenz erhöhen kann und ungültige History keinen
+Einfluss hat. Die Kotlin-Tests prüfen Persistenz, stabile Profilwahl, alle Features
+und begrenzte Schwellenwerte.
+
+Bei einem Richtungswechsel mit identischen Endpunkten ist die zwischenzeitliche
+Bewegung aus zwei Bildern grundsätzlich nicht rekonstruierbar; dieser Fall wird
+offen als Grenze ausgewiesen. Beim Schnitt ist die direkte Shaderausgabe nur eine
+Stressmessung: im echten Pfad verhindert Pacer die Interpolation erkannter Schnitte.
+
+Die unveränderten Windows-Decoder-Integrationstests haben auf diesem Host drei
+bereits am Basiscommit reproduzierte Fehler bei der Allokationszählung: H.264 NV12,
+HEVC NV12 und HEVC P010 erwarten 60 statt beobachteter 120 Allokationen. Dafür wurde
+keine unbeteiligte Decoderänderung vorgenommen. Zwei weitere Golden-Vergleiche
+scheiterten zunächst an von Git konvertierten CRLF-Fixtures; deren unveränderter
+Repositoryinhalt wurde lokal mit originalen LF-Bytes erneut verwendet.
+
+Ein vierter bestehender Hostfehler betrifft
+pair::tests::search_refused_means_pin_screen_closed: Windows meldet UDP/ICMP hier
+als Verbindungsreset (10054), der Test erwartet PinScreenNotOpen. Auch dieser Fehler
+wurde separat am unveränderten Basiscommit reproduziert. Nach gezieltem Ausnehmen
+dieser vier Tests bestehen 711 Workspace-Tests; fünf bestehende Tests bleiben
+regulär ignoriert. Es wird deshalb kein vollständig grüner unbereinigter Windows-
+Testlauf behauptet. Die beiden Golden-Tests sind nach LF-Normalisierung erfolgreich.
+
+cargo clippy --workspace --all-targets --locked -- -D warnings ist lokal ebenfalls
+erfolgreich. Das in AGENTS.md genannte deslop-please ist auf diesem Host nicht
+installiert und konnte nicht ausgeführt werden.
+
+Die abschließenden Build- und Workspace-Ergebnisse sowie die numerischen RGB-Fehler
+werden im beigefügten Ergebnisanhang ergänzt. Der Actions-Workflow führt Medien-Tests,
+Android-Clippy, Shader-Vergleiche, Kotlin-Unit-Tests und den ARM64-Release-APK-Build
+aus und stellt JSON-Messwerte und APK als Artefakte bereit.
+
+8. Verbleibende Risiken und erster Pixel-7-Pro-Test
+
+Nicht gemessen: Mali-G710-GPU-Zeit, thermische Stabilität, Energieverbrauch,
+dauerhafte 60-FPS-Ausgabe, reale Eingabelatenz und ein Vergleich mit PXPlay.
+Es gibt keinen Beleg dafür, dass die Performance unverändert bleibt. Zusätzliche
+RGB-Abfragen, Vektorauswahl und Vollauflösungsgather können GPU-Bandbreite und
+Rechenzeit deutlich erhöhen. Der bestehende Überlastschutz bleibt aktiv.
+
+Begrenzte Suchweite, verdeckte Information, repetitive Strukturen und wechselnde
+Beleuchtung können weiterhin Fehler erzeugen. Die Maske besitzt keine echte Tiefe.
+Weiche einseitige Auswahl und History-Dämpfung können lokal Restghosting bzw.
+verzögerte Rückkehr zur vollen Interpolation verursachen. Die synthetische Auswahl
+ist klein und diente auch zur Entwicklung; sie ist kein unabhängiger allgemeiner
+Qualitätsnachweis. Ein größerer Korpus aus zurückgehaltenem Spielmaterial ist nötig.
+
+Für den ersten Test: 1080p, Stream-Quality Sharpest, HDR aus, Smoother motion an,
+Frame generation quality Performance, alle vier Verbesserungen an, Schwellenwerte
+Normal, Debug Off. Danach dieselbe reproduzierbare Kamerafahrt mit Original und
+Balanced vergleichen. Performance ist der vorsichtige Einstieg wegen geringerer
+Zusatzarbeit und zeigte in diesen synthetischen Fällen bereits gute Werte. Quality
+erst nach erfolgreichem Dauerlauf von Balanced testen.
+
+Pro Profil mindestens 10–15 Minuten mit vergleichbarer Geräte-/Umgebungstemperatur
+prüfen: logcat-Zeiten, generated_submitted_fps, verworfene Bilder, Slotabweichungen,
+Überlastpausen und subjektive Controllerlatenz. Kurze Debug-Aufnahmen separat
+erstellen. Ein menschlicher Sichttest an Zäunen, Geländern und HUD-Kanten sowie
+Hardwaremessungen sind vor einer Änderung des Standardprofils erforderlich.
+
+Das Workflow-APK verwendet wie der bisherige Testworkflow einen neu erzeugten
+Testsignierschlüssel. Eine bestehende Installation mit anderem Zertifikat lässt
+sich damit nicht direkt aktualisieren. Für datenerhaltende Update-Tests muss mit
+demselben eigenen Keystore gebaut werden; die manuelle PSN-Registrierungsfunktion
+selbst wurde im Quellcode unverändert erhalten.
+
+9. Geänderte Dateien
+
+crates/rp-media/src/frame_quality.rs
+  Validierte atomare Android-Konfiguration, Profilkosten und native Eingabetests.
+crates/rp-media/src/lib.rs
+  Export des Konfigurationsmoduls; andere Backends verwenden es nicht.
+crates/rp-media/src/android/gl.rs
+  Optionale Qualitätsressourcen, Filter/Analyse/Rekonstruktion, History, Debugmessung,
+  Fallback auf Original. Bestehende Targets werden wiederverwendet.
+crates/rp-media/src/android/framegen.rs
+  Erweiterte FPS-/Schnitt-/Slot-/Verwerfungsdiagnostik; Pacing-Algorithmus beibehalten.
+crates/rp-media/src/android/shaders/filter.frag
+  Kantengeführte RGB-Vektorauswahl mit lokaler x/y-Verfeinerung.
+crates/rp-media/src/android/shaders/quality.glsl
+  Gemeinsame Flow-Dekodierung und kantengeführte Vektorinterpolation.
+crates/rp-media/src/android/shaders/analyze.frag
+  Richtungsgetrennte Konsistenz, Confidence, Sichtbarkeit und temporale Maskenpflege.
+crates/rp-media/src/android/shaders/adaptive.frag
+  Native Rekonstruktion, adaptive Quellwahl, Detailprüfung und Debug-Ansichten.
+crates/rp-ffi/src/lib.rs
+  Android-JNI-Funktion für die Qualitätskonfiguration.
+apps/android/app/src/main/kotlin/dev/couchjet/android/AppSettings.kt
+  Persistente Profile, vier Schalter, Debug und Schwellenwerte.
+apps/android/app/src/main/kotlin/dev/couchjet/android/NativeWindow.kt
+  Passende native Deklaration.
+apps/android/app/src/main/kotlin/dev/couchjet/android/StreamActivity.kt
+  Übergabe der Einstellungen vor dem Streamstart.
+apps/android/app/src/main/kotlin/dev/couchjet/android/Settings.kt
+  Profilwahl und erweiterte Einstellungen.
+apps/android/app/src/test/kotlin/dev/couchjet/android/FrameGenerationSettingsTest.kt
+  Persistenz- und Eingabevalidierungstests.
+tools/framegen/run.mjs und synthetic.js
+  Automatischer Browser-/Shader-Harness, Ground Truth, Profil- und Ablationstests.
+.github/workflows/android-build.yml
+  Automatische Branch-/PR-Prüfung, Shader-/Medien-/Kotlin-Tests und APK-Artefakt.
+docs/android-frame-generation.txt
+  Dieser nachvollziehbare Bericht.
+
+Die bisherigen Originalshader match.frag, median.frag und warp.frag wurden nicht
+verändert. Ebenso unverändert sind die manuelle PSN-Account-ID-Registrierung und
+die unbeteiligten Netzwerk-, Audio-, Controller- und Plattformimplementierungen.
+
+10. Gemessene synthetische Bildfehler
+
+Mittlerer absoluter RGB-Bytefehler gegenüber dem echten synthetischen Zwischenbild;
+kleiner ist besser. Gemessen im inneren Bildbereich mit 16 Pixel Randabstand.
+Profilvorgaben einschließlich nativer Schwellenquantisierung, alle Features aktiv.
+
+Szene                 Original   Performance   Balanced   Quality
+Kameraschwenk          15,658        11,876       12,935    14,388
+Dünne bewegte Linie    12,736        11,225       10,990    10,379
+Gitter                 42,065        40,322       39,145    39,423
+Repetitive Struktur    34,194        24,891       28,702    29,637
+Überlagerte Objekte    16,320        15,174       15,881    15,877
+Freigelegter Bereich   13,045        10,985       10,901    10,488
+Richtungswechsel       28,692        28,692       28,692    28,692
+Statische Szene         0,000         0,000        0,000     0,000
+Schnitt, Shader-Stress   2,146         0,015        0,016     0,027
+
+Über die ersten sechs Fälle, gleiches Gewicht je Szene: Reduktion des mittleren
+Fehlers um 14,58 % (Performance), 11,54 % (Balanced), 10,32 % (Quality) gegenüber
+Original. Das ist eine Auswertung dieses Entwicklungskorpus, keine allgemeine
+Qualitätsgarantie. Quality gewinnt bei der dünnen Linie und Freilegung, ist aber
+beim Schwenk schlechter als die günstigeren Profile. Die vollständigen ungerundeten
+Werte stehen in den JSON-Messwerten.
+
+Der Schnitt-Stresswert ist kein Maß für die globale Szenenwechselstrategie; diese
+verhindert die Interpolation erkannter Schnitte bereits im Pacer. Beim dargestellten
+Richtungswechsel sind die Endbilder identisch; kein Verfahren aus zwei Bildern kann
+die tatsächliche Bewegung dazwischen eindeutig ermitteln.
+
+11. Abschließender Buildnachweis und Commits
+
+Endgültiger Implementierungsstand:
+3d691bcc4e64ce3b2c99fe8341d5cd112d94bc3d
+GitHub Actions:
+https://github.com/neocromicon/couchjet/actions/runs/47005903162
+
+Dieser Lauf ist vollständig erfolgreich: Medien-Unit-Tests, Android-Clippy,
+produktive Shader-Vergleiche, Kotlin-Kompilierung, testDebugUnitTest und
+assembleRelease. Gradle meldet BUILD SUCCESSFUL nach 4 Minuten 41 Sekunden.
+Das ist eine Builddauer auf dem CI-Runner, keine Frame-Generation-Verarbeitungszeit.
+APK-Artefakt: Couchjet-Android-ARM64, ID 15672099475.
+Synthetische Messwerte: framegen-synthetic-quality, ID 15673170809.
+
+Ein vorangegangener Lauf scheiterte beim Abruf des unveränderten Compose-Plugins
+2.2.21. Der unveränderte Wiederholungsversuch war erfolgreich; es wurde dafür kein
+Plugin-Downgrade und keine Änderung der Android-Abhängigkeiten vorgenommen.
+
+Implementierungscommits:
+67485cf – Gemeinsame Zuverlässigkeitsanalyse und adaptive Android-Rekonstruktion.
+c4cc83c – Android-Profile, Einzelschalter und JNI-Konfigurationskanal.
+56e6a95 – Produktive Shader gegen synthetische Ground Truth in Android-CI prüfen.
+72d0e3c – Tatsächliche lokale Fallback-Entscheidung ausschließlich im Debug messen.
+3d691bc – Performance mit direkter Auswahl kantengeführter Donorvektoren entlasten.
+
+Ein anschließender reiner Dokumentationscommit enthält diesen Bericht; er verändert
+den getesteten Implementierungsstand nicht. Der Branch ist veröffentlicht, main
+wurde nicht verändert und es wurde nichts gemergt.
