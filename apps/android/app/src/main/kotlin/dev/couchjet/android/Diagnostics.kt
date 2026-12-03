@@ -196,6 +196,8 @@ object Diagnostics {
             hardware = "${Build.MANUFACTURER} ${Build.MODEL}",
         )
         val report = withContext(Dispatchers.IO) {
+            val gpu = runCatching { NativeWindow.frameGenerationReport() }
+                .getOrDefault("GPU diagnostics unavailable")
             text(log, device, LastCrash.section(context),
                 Library.savedSecrets(context) + listOfNotNull(Pairing.accountId(context), Pairing.onlineId(context))) + "\n\nFrame generation profiling\n" + gpu
         }
