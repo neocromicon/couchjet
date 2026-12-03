@@ -22,6 +22,8 @@ def main():
     ref = api('/git/ref/tags/android-version-counter')
     parent = ref['object']['sha'] if ref else os.environ['GITHUB_SHA']
     commit = api('/git/commits/' + parent)
+    source = os.environ['GITHUB_SHA']
+    current = commit if parent == source else api('/git/commits/' + source)
     last = 0
     if ref:
         match = re.fullmatch(r'Couchjet Android versionCode (\d+)', commit['message'])
@@ -29,7 +31,9 @@ def main():
         last = int(match[1])
     code = next_version(int(time.time()), last)
     new = api('/git/commits', 'POST', {'message': f'Couchjet Android versionCode {code}',
-        'tree': commit['tree']['sha'], 'parents': [parent]})
+        # Keep workflow files identical to this trusted source commit. The previous
+        # counter remains a parent, so the single ref still advances without force.
+        'tree': current['tree']['sha'], 'parents': list(dict.fromkeys([source, parent]))})
     if ref: api('/git/refs/tags/android-version-counter', 'PATCH', {'sha': new['sha'], 'force': False})
     else: api('/git/refs', 'POST', {'ref': 'refs/tags/android-version-counter', 'sha': new['sha']})
     with open(os.environ['GITHUB_ENV'], 'a') as f: f.write(f'ANDROID_VERSION_CODE={code}\n')

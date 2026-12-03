@@ -764,7 +764,7 @@ impl Report {
         ));
         let elapsed = started.elapsed().as_secs_f64().max(0.001);
         log(&format!(
-            "framegen input_fps={:.2} unique_observed_fps={:.2} generated_submitted_fps={:.2} generated_computed={} repeats={} repeats_not_shown={} generated_discarded={} source_superseded={} cuts={} stills={} slot_submission_abs_mean_us={:.0} slot_submission_abs_max_us={:.0}",
+            "framegen input_fps={:.2} unique_observed_fps={:.2} generated_submitted_fps={:.2} generated_command_batches={} repeats={} repeats_not_shown={} generated_discarded={} source_superseded={} cuts={} stills={} slot_submission_abs_mean_us={:.0} slot_submission_abs_max_us={:.0}",
             f64::from(self.frames + self.replaced) / elapsed,
             f64::from(self.frames - self.repeats) / elapsed,
             f64::from(self.presented_generated) / elapsed,

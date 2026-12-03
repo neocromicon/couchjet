@@ -23,7 +23,7 @@ class VersionCodeTest(unittest.TestCase):
             calls.append((route, method, data))
             if route == '/git/ref/tags/android-version-counter':
                 return {'object': {'sha': 'previous'}} if existing else None
-            if method == 'GET': return {'message': existing or 'Source commit', 'tree': {'sha': 'same-tree'}}
+            if method == 'GET': return {'message': existing or 'Source commit', 'tree': {'sha': 'current-tree' if route.endswith('/source') else 'old-tree'}}
             if method == 'POST' and route == '/git/commits': return {'sha': 'next'}
             if fail_update: raise RuntimeError('counter update refused')
             return {}
@@ -36,14 +36,15 @@ class VersionCodeTest(unittest.TestCase):
 
     def test_first_allocation_preserves_tree_and_creates_counter(self):
         calls = self.allocate()
-        self.assertEqual({'message': 'Couchjet Android versionCode 100', 'tree': 'same-tree', 'parents': ['source']}, calls[2][2])
+        self.assertEqual({'message': 'Couchjet Android versionCode 100', 'tree': 'current-tree', 'parents': ['source']}, calls[2][2])
         self.assertEqual(('/git/refs', 'POST', {'ref': 'refs/tags/android-version-counter', 'sha': 'next'}), calls[3])
         self.assertEqual('ANDROID_VERSION_CODE=100\n', self.output)
 
     def test_existing_counter_advances_fast_forward_without_force(self):
         calls = self.allocate('Couchjet Android versionCode 600')
-        self.assertEqual(['previous'], calls[2][2]['parents'])
-        self.assertEqual({'sha': 'next', 'force': False}, calls[3][2])
+        self.assertEqual(['source', 'previous'], calls[3][2]['parents'])
+        self.assertEqual('current-tree', calls[3][2]['tree'])
+        self.assertEqual({'sha': 'next', 'force': False}, calls[4][2])
         self.assertEqual('ANDROID_VERSION_CODE=601\n', self.output)
 
     def test_unexpected_tag_refuses_overwrite(self):

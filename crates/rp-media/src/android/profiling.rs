@@ -45,10 +45,12 @@ impl Profiler {
         crate::frame_quality::pin(
             "config",
             format!(
-                "profiling_enabled={on} requested_profile={} features={} debug={} effective_original={} auto_load={} experimental_fences={} detector_reduction={} invasive_cpu_stage_measurements={}",
+                "profiling_enabled={on} requested_profile={} features={} debug={} consistency={} residual={} effective_original={} auto_load={} experimental_fences={} detector_reduction={} invasive_cpu_stage_measurements={}",
                 c.profile,
                 c.features,
                 c.debug,
+                c.consistency,
+                c.residual,
                 c.profile == 0 || c.features == 0,
                 crate::frame_quality::auto_load(),
                 crate::frame_quality::experiment(),
