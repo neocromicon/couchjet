@@ -1,16 +1,34 @@
 //! Android frame-generation configuration, snapshotted when its GL context starts.
 //! No pixel transfers or per-frame locks. Other backends do not use this module.
-use std::sync::atomic::{AtomicU64, AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 static AUTO_LOAD: AtomicBool = AtomicBool::new(false);
-pub fn set_auto_load(on:bool){AUTO_LOAD.store(on,Relaxed);}
-pub fn auto_load()->bool{AUTO_LOAD.load(Relaxed)}
-pub fn reset_report(){REPORT.lock().unwrap_or_else(|e|e.into_inner()).clear();}
+pub fn set_auto_load(on: bool) {
+    AUTO_LOAD.store(on, Relaxed);
+}
+pub fn auto_load() -> bool {
+    AUTO_LOAD.load(Relaxed)
+}
+pub fn reset_report() {
+    REPORT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
 static PROFILING: AtomicBool = AtomicBool::new(false);
-pub fn set_profiling(on: bool) { PROFILING.store(on, Relaxed); }
-pub fn profiling() -> bool { PROFILING.load(Relaxed) }
+pub fn set_profiling(on: bool) {
+    PROFILING.store(on, Relaxed);
+}
+pub fn profiling() -> bool {
+    PROFILING.load(Relaxed)
+}
 static REPORT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-pub fn note(line: String) { let mut r=REPORT.lock().unwrap_or_else(|e|e.into_inner()); if r.len()>=160 {r.remove(0);} r.push(line); }
-pub fn report() -> String { REPORT.lock().unwrap_or_else(|e|e.into_inner()).join("\n") }
+pub fn note(line: String) {
+    let mut r = REPORT.lock().unwrap_or_else(|e| e.into_inner());
+    if r.len() >= 160 {
+        r.remove(0);
+    }
+    r.push(line);
+}
+pub fn report() -> String {
+    REPORT.lock().unwrap_or_else(|e| e.into_inner()).join("\n")
+}
 
 /// Bits: occlusion, confidence, edges, adaptive reconstruction.
 pub const ALL: u32 = 15;
@@ -93,13 +111,55 @@ mod tests {
 
 /// Slow recovery and fast reduction; never substitutes duplicated frames.
 #[derive(Default)]
-pub struct Load { reduced:bool, hot:u32, cool:u32 }
-impl Load {
- pub fn reduced(&self)->bool{self.reduced}
- pub fn update(&mut self,ms:f64){
-  if ms>18.0{self.hot+=1;self.cool=0;}else if ms<12.0{self.cool+=1;self.hot=0;}else{self.hot=0;self.cool=0;}
-  if !self.reduced&&self.hot>=8{self.reduced=true;note("load: optional refinement reduced (CPU completed-work wall >18ms)".into());}
-  if self.reduced&&self.cool>=120{self.reduced=false;self.cool=0;self.hot=0;note("load: optional refinement restored after sustained headroom".into());}
- }
+pub struct Load {
+    reduced: bool,
+    hot: u32,
+    cool: u32,
 }
-#[cfg(test)] mod load_tests {use super::*;#[test] fn hysteresis(){let mut l=Load::default();for _ in 0..7{l.update(20.0);}assert!(!l.reduced());l.update(20.0);assert!(l.reduced());for _ in 0..119{l.update(10.0);}assert!(l.reduced());l.update(10.0);assert!(!l.reduced());}}
+impl Load {
+    pub fn reduced(&self) -> bool {
+        self.reduced
+    }
+    pub fn update(&mut self, ms: f64) {
+        if ms > 18.0 {
+            self.hot += 1;
+            self.cool = 0;
+        } else if ms < 12.0 {
+            self.cool += 1;
+            self.hot = 0;
+        } else {
+            self.hot = 0;
+            self.cool = 0;
+        }
+        if !self.reduced && self.hot >= 8 {
+            self.reduced = true;
+            note("load: optional refinement reduced (CPU completed-work wall >18ms)".into());
+        }
+        if self.reduced && self.cool >= 120 {
+            self.reduced = false;
+            self.cool = 0;
+            self.hot = 0;
+            note("load: optional refinement restored after sustained headroom".into());
+        }
+    }
+}
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+    #[test]
+    fn hysteresis() {
+        let mut l = Load::default();
+        for _ in 0..7 {
+            l.update(20.0);
+        }
+        assert!(!l.reduced());
+        l.update(20.0);
+        assert!(l.reduced());
+        for _ in 0..119 {
+            l.update(10.0);
+        }
+        assert!(l.reduced());
+        l.update(10.0);
+        assert!(!l.reduced());
+    }
+}

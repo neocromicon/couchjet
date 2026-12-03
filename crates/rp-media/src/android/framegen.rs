@@ -548,7 +548,7 @@ fn run(
                 });
                 let now = seconds();
                 let (anchor, refresh) = (gl.last_shown(now), gl.refresh_hz());
-                let planning=gl.planning_stamp();
+                let planning = gl.planning_stamp();
                 let slots = pacer.place(made, now, anchor, refresh);
                 gl.planning_done(planning);
                 report.skipped += u32::from(slots.skipped);
