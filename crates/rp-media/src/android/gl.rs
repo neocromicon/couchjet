@@ -15,6 +15,10 @@ use std::collections::VecDeque;
 #[path = "profiling.rs"]
 mod profiling;
 use profiling::Profiler;
+#[path="retire.rs"] mod retire;
+use retire::Retirement;
+#[path="reduction.rs"] mod reduction;
+use reduction::Reduction;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 
@@ -26,6 +30,7 @@ use crate::dedup::{self, Detector, Seen};
 use crate::frame_quality::{self, Config};
 use crate::motion::{self, LEVELS};
 
+#[link(name="android")] unsafe extern "C"{fn ANativeWindow_setFrameRate(window:*mut c_void,rate:f32,compatibility:i8)->i32;}
 type EGLint = i32;
 type EGLBoolean = u32;
 type Handle = *mut c_void;
@@ -147,6 +152,11 @@ unsafe extern "C" {
     fn glPixelStorei(name: u32, value: i32);
     fn glViewport(x: i32, y: i32, width: i32, height: i32);
     fn glFinish();
+    fn glFlush();
+    fn glBlitFramebuffer(a:i32,b:i32,c:i32,d:i32,e:i32,f:i32,g:i32,h:i32,mask:u32,filter:u32);
+    fn glFenceSync(condition:u32,flags:u32)->Handle;
+    fn glClientWaitSync(sync:Handle,flags:u32,timeout:u64)->u32;
+    fn glDeleteSync(sync:Handle);
     fn glGenVertexArrays(count: i32, arrays: *mut u32);
     fn glBindVertexArray(array: u32);
     fn glDrawArrays(mode: u32, first: i32, count: i32);
@@ -540,9 +550,10 @@ pub(super) struct Held {
     /// The presentation time the frame was queued with: `Shared::us` at `submit`.
     pub pts_us: u64,
     /// Tells this frame from every other, for the luma levels made from it.
-    serial: u64,
+    pub serial: u64,
     /// Declared last: the texture and the EGL image go first (in `drop`), the buffer after.
-    _image: Image,
+    _image: Option<Image>,
+    retirement:std::rc::Rc<Retirement>,
     profiler: std::rc::Rc<Profiler>,
 }
 
@@ -552,6 +563,10 @@ impl Drop for Held {
         // Whatever was drawn from the buffer is finished before it goes back to the decoder;
         // the image is destroyed before the `AImage` it was made from.
         let start = self.profiler.stamp();
+        if self.retirement.enabled.get(){
+            if let Some(image)=self._image.take(){self.retirement.retire(self.texture,self.egl_image,self.display,image);}
+            self.profiler.cpu(2,start);return;
+        }
         unsafe {
             glFinish();
             glDeleteTextures(1, &self.texture);
@@ -586,7 +601,11 @@ pub(super) struct Gl {
     profiler: std::rc::Rc<Profiler>,
     load: crate::frame_quality::Load,
     auto_load: bool,
+    retirement:std::rc::Rc<Retirement>,
+    completion:Handle,
+    completion_started:Option<std::time::Instant>,
     readback: Vec<u8>,
+    reduction:Option<Reduction>,
     serial: u64,
     /// A pass failed: no more generated frames from this context.
     broken: bool,
@@ -597,7 +616,10 @@ pub(super) struct Gl {
     swap_failures: u32,
     presentation_time: bool,
     frame_times: Option<FrameTimes>,
-    frame_ids: VecDeque<u64>,
+    frame_ids: VecDeque<(u64,f64,bool)>,
+    compositor_real:u64,compositor_generated:u64,compositor_invalid:u64,compositor_expired:u64,
+    timestamp_supported:bool,
+    last_display:f64,display_gaps:Vec<f64>,display_errors:Vec<f64>,
     refresh_hz: f64,
     refresh_age: u32,
     /// Last: the context goes after everything made in it.
@@ -682,6 +704,8 @@ impl Gl {
         window
             .set_buffers_geometry(size.0 as i32, size.1 as i32, Some(visual.into()))
             .map_err(|e| format!("ANativeWindow_setBuffersGeometry: {e}"))?;
+        // API 30 hint only: compositor may choose 60 or a compatible 120 Hz mode.
+        unsafe{ANativeWindow_setFrameRate(window.ptr().as_ptr().cast(),60.0,1);}
         let mut egl = Egl {
             display,
             surface: ptr::null_mut(),
@@ -822,11 +846,14 @@ impl Gl {
             flow,
             smooth,
             quality,
+            retirement:std::rc::Rc::new(Retirement::new()),
+            completion:ptr::null_mut(),completion_started:None,
             profiler: std::rc::Rc::new(Profiler::new()),
             load: crate::frame_quality::Load::default(),
             auto_load: crate::frame_quality::auto_load()
                 && config.profile == 4
                 && config.features != 0,
+            reduction:if crate::frame_quality::reduction(){match Reduction::new((across.div_ceil(4) as u32,down as u32)){Ok(r)=>Some(r),Err(e)=>{log(&format!("Detector reduction unavailable, using synchronous samples: {e}"));None}}}else{None},
             readback: Vec::new(),
             serial: 0,
             broken: false,
@@ -835,7 +862,8 @@ impl Gl {
             swap_failures: 0,
             presentation_time: has("EGL_ANDROID_presentation_time"),
             frame_times,
-            frame_ids: VecDeque::with_capacity(FRAME_IDS),
+            frame_ids: VecDeque::with_capacity(64),
+            compositor_real:0,compositor_generated:0,compositor_invalid:0,compositor_expired:0,timestamp_supported:frame_times.is_some(),last_display:0.0,display_gaps:Vec::new(),display_errors:Vec::new(),
             refresh_hz: REFRESH_HZ,
             refresh_age: 0,
             egl,
@@ -960,7 +988,8 @@ impl Gl {
             layout: [right - left, bottom - top, wide, high],
             pts_us,
             serial: self.serial,
-            _image: image,
+            _image: Some(image),
+            retirement:std::rc::Rc::clone(&self.retirement),
             profiler: std::rc::Rc::clone(&self.profiler),
         })
     }
@@ -1011,6 +1040,13 @@ impl Gl {
         self.sample
             .set(c"size", &[self.size.0 as f32, self.size.1 as f32]);
         self.draw(Some(&self.sampled));
+        if let Some(mut reduction)=self.reduction.take(){
+            let start=self.profiler.stamp();let result=reduction.judge(self,detector,size,across,down);self.profiler.cpu(1,start);
+            if let Ok(seen)=result{self.reduction=Some(reduction);if seen.cut||seen.still{self.reset_quality();}return seen;}
+            detector.reset();crate::frame_quality::note("Detector reduction failed: original same-frame readback restored".into());
+            // Restore the sampled framebuffer: a failed reduction may have bound another target.
+            unsafe{glBindFramebuffer(GL_FRAMEBUFFER,self.sampled.framebuffer);}
+        }
         self.readback.resize(packed * down, 0);
         // SAFETY: the target just drawn is the framebuffer bound; the buffer holds its
         // width x height RGBA pixels, rows packed without padding (`GL_PACK_ALIGNMENT` 1).
@@ -1045,6 +1081,14 @@ impl Gl {
         seen
     }
 
+    pub(super) fn async_pipeline(&self)->bool{self.retirement.enabled.get()}
+    pub(super) fn generated_ready(&mut self)->bool{
+        self.retirement.collect(false);
+        if self.completion.is_null(){return true}
+        let status=unsafe{glClientWaitSync(self.completion,0,0)};
+        if status==0x911D{unsafe{glFinish()};self.retirement.enabled.set(false);return true;}
+        status==0x911A||status==0x911C
+    }
     pub(super) fn reset_quality(&mut self) {
         if let Some(q) = &mut self.quality {
             q.valid = false;
@@ -1136,7 +1180,11 @@ impl Gl {
         let finish = self.profiler.stamp();
         // SAFETY: the context is current.
         let error = unsafe {
-            glFinish();
+            if self.retirement.enabled.get(){
+                if !self.completion.is_null(){glDeleteSync(self.completion);}
+                self.completion=glFenceSync(0x9117,0);self.completion_started=Some(std::time::Instant::now());glFlush();
+                if self.completion.is_null(){glFinish();self.retirement.enabled.set(false);}
+            }else{glFinish();}
             glGetError()
         };
         if error != 0 {
@@ -1321,7 +1369,8 @@ impl Gl {
 
     /// Hands the back buffer to the compositor, to be shown at `at` (seconds on
     /// `CLOCK_MONOTONIC`) where the device takes a time. False when the window refused it.
-    pub(super) fn swap(&mut self, at: f64) -> bool {
+    pub(super) fn swap(&mut self, at: f64,generated:bool) -> bool {
+        self.poll_compositor();
         let start = self.profiler.stamp();
         let (display, surface) = (self.egl.display, self.egl.surface);
         // SAFETY: this context's display and surface, current on this thread; the function
@@ -1330,10 +1379,10 @@ impl Gl {
             if let Some(times) = self.frame_times {
                 let mut id = 0;
                 if (times.next_frame_id)(display, surface, &mut id) != 0 {
-                    if self.frame_ids.len() == FRAME_IDS {
-                        self.frame_ids.pop_front();
+                    if self.frame_ids.len() == 64 {
+                        self.frame_ids.pop_front();self.compositor_expired+=1;
                     }
-                    self.frame_ids.push_back(id);
+                    self.frame_ids.push_back((id,at,generated));
                 }
             }
             if self.presentation_time {
@@ -1348,6 +1397,7 @@ impl Gl {
         };
         self.profiler.cpu(3, start);
         if error != 0 {
+            if self.frame_ids.back().is_some_and(|p|p.1==at){self.frame_ids.pop_back();}
             self.swap_failures += 1;
             self.complain("the window would not take a frame", error.into());
         } else {
@@ -1359,34 +1409,26 @@ impl Gl {
     /// The last time a frame of this window reached the screen, in seconds on
     /// `CLOCK_MONOTONIC`; 0 when the device does not say or nothing recent is known. It gives
     /// `Pacer::place` the phase of the display's refresh.
-    pub(super) fn last_shown(&self, now: f64) -> f64 {
-        let Some(times) = self.frame_times else {
-            return 0.0;
-        };
-        let name = [EGL_DISPLAY_PRESENT_TIME_ANDROID];
-        for id in self.frame_ids.iter().rev() {
-            let mut at = [0i64];
-            // SAFETY: one name and room for one value; an id this surface gave out.
-            let known = unsafe {
-                (times.frame_timestamps)(
-                    self.egl.display,
-                    self.egl.surface,
-                    *id,
-                    1,
-                    name.as_ptr(),
-                    at.as_mut_ptr(),
-                )
-            };
-            let at = at[0] as f64 / 1e9;
-            // Pending and invalid times are negative. Anything else must be a moment just
-            // past on this clock, or it is no use as a phase.
-            if known != 0 && at > 0.0 && at <= now + 0.1 && now - at < 1.0 {
-                return at;
+    pub(super) fn last_shown(&mut self, now:f64)->f64{self.poll_compositor();if self.last_display>0.0&&now-self.last_display<1.0{self.last_display}else{0.0}}
+    fn poll_compositor(&mut self){
+        if !self.timestamp_supported{crate::frame_quality::pin("compositor","Compositor presented=unavailable (display timestamp unsupported)".into());return;}
+        let Some(times)=self.frame_times else{crate::frame_quality::pin("compositor","Compositor presented=unavailable (extension absent)".into());return;};
+        let mut pending=VecDeque::new();
+        while let Some((id,target,generated))=self.frame_ids.pop_front(){
+            let mut at=[-2i64];let names=[EGL_DISPLAY_PRESENT_TIME_ANDROID];
+            let ok=unsafe{(times.frame_timestamps)(self.egl.display,self.egl.surface,id,1,names.as_ptr(),at.as_mut_ptr())};
+            if ok==0{self.compositor_expired+=1;let error=unsafe{eglGetError()};if error==0x300C{self.timestamp_supported=false;}}
+            else if at[0]==-2{pending.push_back((id,target,generated));}
+            else if at[0]<0{self.compositor_invalid+=1;}
+            else{let shown=at[0]as f64/1e9;if generated{self.compositor_generated+=1;}else{self.compositor_real+=1;}
+                if self.last_display>0.0&&shown>self.last_display{if self.display_gaps.len()>=256{self.display_gaps.remove(0);}self.display_gaps.push((shown-self.last_display)*1000.0);}
+                self.last_display=self.last_display.max(shown);if self.display_errors.len()>=256{self.display_errors.remove(0);}self.display_errors.push((shown-target)*1000.0);
             }
         }
-        0.0
+        self.frame_ids=pending;
+        let summary=|v:&[f64]|{if v.is_empty(){return "unavailable".into()}let mut a=v.to_vec();a.sort_by(f64::total_cmp);let q=|p:usize|a[(a.len()*p).div_ceil(100).saturating_sub(1).min(a.len()-1)];format!("n={} mean={:.3} median={:.3} p90={:.3} p95={:.3} max={:.3}",a.len(),a.iter().sum::<f64>()/a.len()as f64,q(50),q(90),q(95),q(100))};
+        crate::frame_quality::pin("compositor",format!("Compositor cumulative (zero is not proof of no presentation; valid timestamps required) presented_real={} presented_generated={} invalid_not_presented={} expired_or_unsupported={} pending={}\nactual_display_gap_ms {}\nactual_minus_requested_ms {}",self.compositor_real,self.compositor_generated,self.compositor_invalid,self.compositor_expired,self.frame_ids.len(),summary(&self.display_gaps),summary(&self.display_errors)));
     }
-
     /// The display's refresh rate, asked of the compositor now and then.
     pub(super) fn planning_stamp(&self) -> Option<std::time::Instant> {
         self.profiler.stamp()

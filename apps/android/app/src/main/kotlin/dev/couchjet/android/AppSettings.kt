@@ -84,6 +84,15 @@ class AppSettings(private val prefs: SharedPreferences, private val tv: Boolean 
         set(v) = prefs.edit().putString("framegen.quality", v.name).apply()
 
     /** Bit mask: disocclusion, confidence, edges, adaptive reconstruction. */
+    var experimentalFences: Boolean
+        get() = prefs.getBoolean("framegen.fences", false)
+        set(v) = prefs.edit().putBoolean("framegen.fences", v).apply()
+    var detectorReduction: Boolean
+        get() = prefs.getBoolean("framegen.reduce", false)
+        set(v) = prefs.edit().putBoolean("framegen.reduce", v).apply()
+    var invasiveProfiling: Boolean
+        get() = prefs.getBoolean("framegen.invasive", false)
+        set(v) = prefs.edit().putBoolean("framegen.invasive", v).apply()
     var frameGenerationAutoLoad: Boolean
         get() = prefs.getBoolean("framegen.autoLoad", false)
         set(v) = prefs.edit().putBoolean("framegen.autoLoad", v).apply()

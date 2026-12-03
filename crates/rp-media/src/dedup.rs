@@ -173,6 +173,13 @@ impl Detector {
         }
     }
 
+    /// Same-frame integer GPU statistics against the last non-repeat source.
+    pub fn look_metrics(&mut self,size:(usize,usize),sum:u64,changed:u64,count:u64)->Seen{
+        if count==0{return Seen::default()}
+        let d=Difference{mean:sum as f64/count as f64,changed:changed as f64/count as f64};
+        self.measured=Some(d);let repeat=self.classify(Some(d.mean));self.size=size;
+        Seen{repeat,cut:!repeat&&d.mean>CUT_MEAN&&d.changed>CUT_SHARE,still:!repeat&&d.mean<STILL_MEAN&&d.changed<STILL_SHARE}
+    }
     /// What [`Detector::look`] went by for the frame it was last given: the mean difference
     /// from the last new picture in 8-bit levels, and the share of the samples that changed.
     /// `None` when there was nothing to compare with. For a trace of its calls.

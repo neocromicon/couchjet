@@ -1,6 +1,15 @@
 //! Android frame-generation configuration, snapshotted when its GL context starts.
 //! No pixel transfers or per-frame locks. Other backends do not use this module.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+static EXPERIMENT: AtomicBool = AtomicBool::new(false);
+static REDUCE: AtomicBool = AtomicBool::new(false);
+static INVASIVE: AtomicBool = AtomicBool::new(false);
+pub fn experiment()->bool{EXPERIMENT.load(Relaxed)}
+pub fn reduction()->bool{REDUCE.load(Relaxed)}
+pub fn invasive()->bool{INVASIVE.load(Relaxed)}
+pub fn set_pipeline(experiment:bool,reduce:bool,invasive:bool){EXPERIMENT.store(experiment,Relaxed);REDUCE.store(reduce,Relaxed);INVASIVE.store(invasive,Relaxed);}
+static PINNED:std::sync::Mutex<std::collections::BTreeMap<String,String>>=std::sync::Mutex::new(std::collections::BTreeMap::new());
+pub fn pin(key:&str,value:String){PINNED.lock().unwrap_or_else(|e|e.into_inner()).insert(key.into(),value);}
 static AUTO_LOAD: AtomicBool = AtomicBool::new(false);
 pub fn set_auto_load(on: bool) {
     AUTO_LOAD.store(on, Relaxed);
@@ -10,6 +19,7 @@ pub fn auto_load() -> bool {
 }
 pub fn reset_report() {
     REPORT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    PINNED.lock().unwrap_or_else(|e|e.into_inner()).clear();
 }
 static PROFILING: AtomicBool = AtomicBool::new(false);
 pub fn set_profiling(on: bool) {
@@ -27,7 +37,8 @@ pub fn note(line: String) {
     r.push(line);
 }
 pub fn report() -> String {
-    REPORT.lock().unwrap_or_else(|e| e.into_inner()).join("\n")
+    let pinned=PINNED.lock().unwrap_or_else(|e|e.into_inner()).values().cloned().collect::<Vec<_>>().join("\n");
+    format!("{}\n{}",pinned,REPORT.lock().unwrap_or_else(|e| e.into_inner()).join("\n"))
 }
 
 /// Bits: occlusion, confidence, edges, adaptive reconstruction.

@@ -255,6 +255,8 @@ impl Pacer {
     }
 
     /// The processor has been found too slow and has not proved itself since.
+    pub fn resting(&self)->bool{self.rest>0}
+
     pub fn behind(&self) -> bool {
         self.behind
     }

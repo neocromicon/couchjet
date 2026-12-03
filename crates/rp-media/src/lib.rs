@@ -27,6 +27,7 @@ pub mod color;
 pub mod dedup;
 pub mod frame_quality;
 pub mod latency;
+pub mod lifecycle;
 pub mod motion;
 pub mod pace;
 pub mod skip;

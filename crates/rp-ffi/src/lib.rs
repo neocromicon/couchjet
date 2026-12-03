@@ -580,6 +580,7 @@ mod jni {
         unsafe { ((**env).NewStringUTF.unwrap())(env,text.as_ptr()) }
     }
     #[unsafe(no_mangle)] pub extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationAutoLoad(_env:*mut c_void,_this:*mut c_void,on:u8){rp_media::frame_quality::set_auto_load(on!=0);}
+    #[unsafe(no_mangle)] pub extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationPipeline(_env:*mut c_void,_this:*mut c_void,fences:u8,reduce:u8,invasive:u8){rp_media::frame_quality::set_pipeline(fences!=0,reduce!=0,invasive!=0);}
     /// Android-only quality settings; independent of the shared UniFFI schema.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_couchjet_android_NativeWindow_frameGenerationQuality(
