@@ -20,7 +20,8 @@ case "$1" in
   APK="$2"
   TOOL_DIR=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
   EXPECTED=$(tr -d '[:space:]' < apps/android/release-cert.sha256)
-  ACTUAL=$("$TOOL_DIR/apksigner" verify --print-certs "$APK" | sed -n 's/^.*Signer.* certificate SHA-256 digest: //p' | head -1)
+  "$TOOL_DIR/apksigner" verify --print-certs "$APK" > "$RUNNER_TEMP/apk-certificate.txt"
+  ACTUAL=$(sed -n 's/^.*Signer.* certificate SHA-256 digest: //p' "$RUNNER_TEMP/apk-certificate.txt" | head -1)
   test "$ACTUAL" = "$EXPECTED" || { echo 'APK signer certificate mismatch'; exit 1; }
   "$TOOL_DIR/aapt" dump badging "$APK" | head -1 > "$RUNNER_TEMP/apk-identity.txt"
   grep -q "name='dev.couchjet.android'" "$RUNNER_TEMP/apk-identity.txt"

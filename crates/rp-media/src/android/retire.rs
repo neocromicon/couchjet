@@ -73,75 +73,53 @@ impl Retirement {
         }
     }
     pub fn retire(&self, texture: u32, image: Handle, display: Handle, buffer: Image) {
-        if self.fault.get() {
-            self.queue.borrow_mut().push_back(Item {
-                texture,
-                image,
-                display,
-                sync: ptr::null_mut(),
-                _buffer: buffer,
-            });
-            return;
-        }
-        self.collect(false);
-        if self.fault.get() {
-            self.queue.borrow_mut().push_back(Item {
-                texture,
-                image,
-                display,
-                sync: ptr::null_mut(),
-                _buffer: buffer,
-            });
-            return;
-        }
-        // Two retired images plus four live reader images fit in experimental maxImages=8.
-        if self.queue.borrow().len() >= 2 {
-            self.collect(true);
-            if self.queue.borrow().len() >= 2 {
-                unsafe { glFinish() };
-                self.collect(false);
-            }
-        }
-        if !self.enabled.get() {
-            unsafe { glFinish() };
-            Self::release(Item {
-                texture,
-                image,
-                display,
-                sync: ptr::null_mut(),
-                _buffer: buffer,
-            });
-            return;
-        }
-        let sync = unsafe {
-            let s = glFenceSync(0x9117, 0);
-            glFlush();
-            s
+        let mut item = Item {
+            texture,
+            image,
+            display,
+            sync: ptr::null_mut(),
+            _buffer: buffer,
         };
-        if sync.is_null() {
-            unsafe { glFinish() };
-            self.enabled.set(false);
-            let item = Item {
-                texture,
-                image,
-                display,
-                sync,
-                _buffer: buffer,
-            };
-            if unsafe { glGetError() } == 0x0507 {
-                self.fault.set(true);
-                self.queue.borrow_mut().push_back(item);
-            } else {
-                Self::release(item);
+        self.collect(false);
+        // Two retired images plus four live reader images fit in experimental maxImages=8.
+        if !self.fault.get() && self.queue.borrow().len() >= 2 {
+            self.collect(true);
+            if !self.fault.get() && self.queue.borrow().len() >= 2 {
+                unsafe { glFinish() };
+                if unsafe { glGetError() } == 0x0507 {
+                    self.fault.set(true);
+                    self.enabled.set(false);
+                } else {
+                    // Finish is the bounded backpressure fallback, even if a driver fails to
+                    // expose the fence signal. All preceding commands have now completed.
+                    for old in self.queue.borrow_mut().drain(..) {
+                        Self::release(old);
+                    }
+                }
             }
+        }
+        if self.fault.get() {
+            self.queue.borrow_mut().push_back(item);
+            return;
+        }
+        if self.enabled.get() {
+            item.sync = unsafe {
+                let sync = glFenceSync(0x9117, 0);
+                glFlush();
+                sync
+            };
+            if !item.sync.is_null() {
+                self.queue.borrow_mut().push_back(item);
+                return;
+            }
+            self.enabled.set(false);
+        }
+        unsafe { glFinish() };
+        if unsafe { glGetError() } == 0x0507 {
+            self.fault.set(true);
+            self.queue.borrow_mut().push_back(item);
         } else {
-            self.queue.borrow_mut().push_back(Item {
-                texture,
-                image,
-                display,
-                sync,
-                _buffer: buffer,
-            });
+            Self::release(item);
         }
     }
 }

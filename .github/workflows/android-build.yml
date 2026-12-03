@@ -57,6 +57,7 @@ jobs:
 
       - name: Test media logic and production frame-generation shaders
         run: |
+          python3 -m unittest discover -s tools/android -p 'test_*.py'
           cargo test -p rp-media --lib --locked
           cargo clippy -p rp-media --target aarch64-linux-android --locked -- -D warnings
           node tools/framegen/run.mjs
@@ -90,11 +91,6 @@ jobs:
       - name: Verify APK certificate, application ID and version
         if: github.event_name != 'pull_request'
         run: sh tools/android/signing.sh verify apps/android/app/build/outputs/apk/release/app-release.apk
-
-      - name: Untrusted PR compile and tests without release secrets
-        if: github.event_name == 'pull_request'
-        working-directory: apps/android
-        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug -Pcouchjet.posthogKey=
 
       - name: Remove temporary keystore
         if: always() && github.event_name != 'pull_request'
@@ -153,6 +149,7 @@ jobs:
 
       - name: Test media logic and production frame-generation shaders
         run: |
+          python3 -m unittest discover -s tools/android -p 'test_*.py'
           cargo test -p rp-media --lib --locked
           cargo clippy -p rp-media --target aarch64-linux-android --locked -- -D warnings
           node tools/framegen/run.mjs

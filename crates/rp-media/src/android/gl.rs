@@ -1162,6 +1162,9 @@ impl Gl {
     }
     pub(super) fn generated_ready(&mut self) -> bool {
         self.retirement.collect(false);
+        if self.retirement.fault.get() {
+            return false;
+        }
         if self.completion.is_null() {
             return true;
         }
@@ -1169,6 +1172,10 @@ impl Gl {
         if status == 0x911D {
             unsafe { glFinish() };
             self.retirement.enabled.set(false);
+            if unsafe { glGetError() } == 0x0507 {
+                self.retirement.fault.set(true);
+                return false;
+            }
             return true;
         }
         status == 0x911A || status == 0x911C

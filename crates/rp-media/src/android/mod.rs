@@ -123,6 +123,9 @@ struct Shared {
     /// Showing frames through OpenGL did not work on this device ([`framegen`]): from the next
     /// session on the decoder renders into the window itself, whatever was asked for.
     framegen_failed: AtomicBool,
+    gen_uncounted: AtomicU64,
+    gen_left_out: AtomicU64,
+    gen_skips: crate::skip::SkipCounters,
     pts: [AtomicU64; IN_FLIGHT],
     lag_us: [AtomicU64; IN_FLIGHT],
 }
@@ -411,6 +414,9 @@ impl McSink {
                 presenting: AtomicBool::new(true),
                 eos: AtomicBool::new(false),
                 framegen_failed: AtomicBool::new(false),
+                gen_uncounted: AtomicU64::new(0),
+                gen_left_out: AtomicU64::new(0),
+                gen_skips: crate::skip::SkipCounters::default(),
                 pts: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
                 lag_us: std::array::from_fn(|_| AtomicU64::new(0)),
             }),
@@ -653,7 +659,11 @@ impl VideoSink for McSink {
     }
 
     fn stats(&self) -> SinkStats {
-        self.shared.counters.snapshot()
+        let mut stats = self.shared.counters.snapshot();
+        stats.framegen_uncounted = self.shared.gen_uncounted.load(Relaxed);
+        stats.framegen_left_out = self.shared.gen_left_out.load(Relaxed);
+        stats.skips = self.shared.gen_skips.snapshot();
+        stats
     }
 
     /// Off: frames keep decoding and are released unrendered. On: the next decoded frame shows

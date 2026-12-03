@@ -30,6 +30,25 @@ class FrameGenerationSettingsTest {
         }
     }
 
+    @Test fun `pipeline experiments default off and survive reopening`() {
+        val prefs = MemoryPrefs()
+        val settings = AppSettings(prefs)
+        assertFalse(settings.experimentalFences)
+        assertFalse(settings.detectorReduction)
+        assertFalse(settings.invasiveProfiling)
+        assertFalse(settings.fusedMobile)
+        settings.experimentalFences = true
+        settings.detectorReduction = true
+        settings.invasiveProfiling = true
+        settings.fusedMobile = true
+        settings.frameGenerationQuality = FrameGenerationQuality.Original
+        val reopened = AppSettings(prefs)
+        assertTrue(reopened.experimentalFences)
+        assertTrue(reopened.detectorReduction)
+        assertTrue(reopened.invasiveProfiling)
+        assertTrue(reopened.fusedMobile)
+    }
+
     @Test fun `invalid tuning values cannot reach native shaders`() {
         val settings = AppSettings(MemoryPrefs())
         settings.frameGenerationConsistency = Float.NaN

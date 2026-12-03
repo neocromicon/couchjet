@@ -123,13 +123,12 @@ jobs:
           test -n "$PIN" || { echo "apps/android/release-cert.sha256 is missing: pin the release key first"; exit 1; }
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.1.12297006" >/dev/null
           cargo install cargo-ndk --locked
+          trap 'sh tools/android/signing.sh cleanup' EXIT
           sh tools/android/signing.sh prepare
           GH_TOKEN="${{ github.token }}" python3 tools/android/version_code.py
           # GITHUB_ENV becomes visible on the next step; read only our public allocator output.
           export ANDROID_VERSION_CODE=$(sed -n "s/^ANDROID_VERSION_CODE=//p" "$GITHUB_ENV" | tail -1)
           export COUCHJET_KEYSTORE="$RUNNER_TEMP/couchjet-release.jks"
-          trap 'sh tools/android/signing.sh cleanup' EXIT
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$COUCHJET_KEYSTORE"
           (cd apps/android && ./gradlew --no-daemon assembleRelease \
             -Pcouchjet.versionCode="$ANDROID_VERSION_CODE" -Pcouchjet.versionName="$VERSION" \
             -Pcouchjet.updateRepo="$GITHUB_REPOSITORY")

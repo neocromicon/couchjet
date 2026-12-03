@@ -386,6 +386,8 @@ impl Due {
             let c = &shared.counters;
             // A generated frame this late would only delay the real one behind it.
             if now - at > GENERATED_LATE {
+                shared.gen_uncounted.fetch_add(1, Relaxed);
+                shared.gen_skips.add(crate::skip::Skip::GeneratedLate);
                 report.late += 1;
                 report.life.terminal(
                     id,
@@ -402,6 +404,7 @@ impl Due {
                 report.presented_generated += 1;
                 report.submission(seconds(), at);
             } else {
+                shared.gen_uncounted.fetch_add(1, Relaxed);
                 report.life.terminal(
                     id,
                     if shared.presenting.load(Relaxed) {
@@ -441,8 +444,9 @@ impl Due {
 
     /// Frames go straight to the screen again: what is waiting is older than what is shown
     /// next. Counted like a decoded frame replaced by a newer one.
-    fn cancel(&mut self, counters: &Counters, report: &mut Report) {
+    fn cancel(&mut self, counters: &Counters, report: &mut Report, shared: &Shared) {
         if let Some(id) = self.generated_id.take() {
+            shared.gen_uncounted.fetch_add(1, Relaxed);
             report.life.terminal(id, "cadence_cancelled");
         }
         self.generated = None;
@@ -581,7 +585,7 @@ fn run(
         };
         if !through {
             // Shown first, without a moment's delay; then only looked at.
-            due.cancel(c, &mut report);
+            due.cancel(c, &mut report,shared);
             show(&mut gl, shared, &frame, seconds(), &mut report);
         }
         let looked = Instant::now();
@@ -609,6 +613,7 @@ fn run(
         match step.turn {
             Turn::LeftOut => {
                 report.life.event(frame.pts_us, "repeat_suppressed");
+                shared.gen_left_out.fetch_add(u64::from(through), Relaxed);
                 report.left_out += u32::from(through);
             }
             Turn::Watched => {}
@@ -649,6 +654,7 @@ fn run(
                     if due.generated.is_some() {
                         due.generated_id = Some(frame.pts_us);
                     } else {
+                        shared.gen_uncounted.fetch_add(1, Relaxed);
                         report.life.terminal(frame.pts_us, "scheduler_no_room");
                     }
                 }
@@ -676,7 +682,11 @@ fn run(
     if let Some((frame, _)) = &due.real {
         report.life.event(frame.pts_us, "real_stream_stop");
     }
+    if due.generated_id.is_some() {
+        shared.gen_uncounted.fetch_add(1, Relaxed);
+    }
     report.life.finish();
+    crate::frame_quality::pin("media_end",format!("media_end received_process={} submitted={} decoded={} generation_uncounted={}",crate::frame_quality::received_total(),c.submitted.load(Relaxed),c.decoded.load(Relaxed),shared.gen_uncounted.load(Relaxed)));
     crate::frame_quality::pin("lifecycle_final", report.life.snapshot());
     drop((before, due));
     c.framegen_behind.store(false, Relaxed);
