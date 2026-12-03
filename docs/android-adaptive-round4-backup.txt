@@ -1,0 +1,34 @@
+Couchjet – verschlüsseltes Backup des bestehenden permanenten Signierschlüssels
+
+Der APK-Signierschlüssel wurde NICHT neu erzeugt oder ersetzt. Die bestehenden vier GitHub Secrets bleiben unverändert. Im bisherigen Arbeitsstand war kein verschlüsseltes Offline-Backup vorhanden; andere Speichermedien wurden nicht durchsucht.
+
+Nach ausdrücklicher zusätzlicher Freigabe wurde ein nur manuell ausgelöster Backupjob verwendet. Er prüft den bestehenden Keystore gegen den öffentlichen Zertifikatfingerabdruck, verschlüsselt Keystore und Zugangsdaten mit AES-256-GCM und verpackt den Zufallsschlüssel mit RSA-OAEP/SHA-256 für den lokal erzeugten öffentlichen Backup-Empfänger. Nur das verschlüsselte Ergebnis wurde als Actions-Artefakt hochgeladen. Die temporäre Klartext-Keystore-Datei der Fingerabdruckprüfung wurde durch den vorhandenen Cleanup entfernt. Das Backup-Passwort und der private Backup-Empfänger bleiben lokal. Dies ist ein separates Verschlüsselungsschlüsselpaar, kein neuer APK-Keystore.
+
+Backup-Run:
+https://github.com/neocromicon/couchjet/actions/runs/47114645000
+
+Zwei zusammengehörige Dateien auf ein eigenes Offline-Speichermedium kopieren:
+1. Couchjet-Permanenter-Keystore.enc.json
+2. Couchjet-Backup-Recovery-Key.encrypted.pem
+Das in der lokalen Abfrage gewählte Backup-Passwort getrennt sicher aufbewahren. Beide Dateien sind verschlüsselt; ohne Passwort und zugehörigen Recovery-Key ist das Keystore-Backup nicht wiederherstellbar. Die lokale Ablage allein ist noch kein physisch getrenntes Offline-Medium.
+
+Öffentliches APK-Zertifikat SHA-256:
+e59c399599c2109a48984ba66b1b1b0d5cf9c43bf44ada8533b6837c747e3cc6
+
+Lokale Prüfung ohne Klartextdateien:
+pwsh -NoProfile -File .\Restore-Couchjet-Backup.ps1 -Backup .\Couchjet-Permanenter-Keystore.enc.json -RecoveryKey .\Couchjet-Backup-Recovery-Key.encrypted.pem
+Das Passwort ausschließlich in der lokalen geschützten Textbox eingeben. Die Prüfung kontrolliert RSA-Empfänger, AES-GCM-Authentifizierung, vorhandene Zugangsdaten und das X.509-Zertifikat im JKS. Ein erfolgreicher Lauf schreibt Couchjet-Backup-Pruefung.txt mit ausschließlich öffentlichem Status. Wenn diese Datei fehlt, ist ein tatsächlicher lokaler Entschlüsselungstest noch nicht bestätigt.
+
+Spätere Wiederherstellung nur bei Bedarf:
+Dem obigen Befehl zusätzlich -Destination 'D:\Offline\Couchjet-Restore' geben. Dort werden der vorhandene couchjet-existing-release.jks und signing-credentials.private.json im Klartext geschrieben. Das Skript verweigert Überschreiben und Ziele innerhalb eines Git-Checkouts. Diese Klartextdateien ausschließlich geschützt verwenden, niemals ins Repository oder in den Chat kopieren.
+
+Zuordnung beim Wiederherstellen der bestehenden GitHub Secrets:
+ANDROID_KEYSTORE_BASE64 = gleichnamiger Wert in signing-credentials.private.json
+ANDROID_KEYSTORE_PASSWORD = COUCHJET_KEYSTORE_PASSWORD aus dieser Datei
+ANDROID_KEY_ALIAS = COUCHJET_KEY_ALIAS
+ANDROID_KEY_PASSWORD = COUCHJET_KEY_PASSWORD
+Nicht neu generieren. Vor einem Release immer denselben öffentlichen Zertifikatfingerabdruck und einen höheren globalen VersionCode prüfen. Der dauerhafte Ref android-version-counter bleibt unverändert im Einsatz.
+
+Die Bereitstellung des verschlüsselten Artefakts ist auf einen Tag begrenzt. Das Backup enthält keine PS5-Registrierung oder App-Daten; es dient ausschließlich der Wiederherstellung der dauerhaften APK-Signatur.
+
+Voraussetzung für das beigefügte Dialogskript: PowerShell 7 unter Windows. Die Verschlüsselungsformate sind standardisiert und nicht an das ursprüngliche Windows-Benutzerprofil gebunden. Die tatsächliche lokale Entschlüsselung samt JKS-Zertifikat wurde in dieser Runde erfolgreich geprüft.

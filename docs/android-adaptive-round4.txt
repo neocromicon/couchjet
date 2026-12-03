@@ -1,0 +1,264 @@
+Couchjet – Entwicklungsrunde 4: Adaptive Bewegungsanalyse und Pipeline
+Stand: 03.12.2026 (Europe/Berlin)
+Repository: https://github.com/neocromicon/couchjet
+Branch: perf/android-adaptive-round4
+Gesicherte Ausgangsbasis: 921b653fc7f2f896a3cf7cbf2aebe92bb377e446
+Runde-3-APK: Code e06effb2c18a4ac1122f0d1554c3e869a9f3de01, VersionCode 218460877
+
+1. Implementiertes Ergebnis und Nachweisgrenze
+
+Zwei zusätzliche Profile sind implementiert: Adaptive RGB (ID 5) und Adaptive Select (ID 6). Beide verwenden im Filter denselben Quell-RGB-Patch mehrfach und erhalten die numerische 8-Bit-Grenze zwischen Donorauswahl und Refinement. Adaptive RGB bewertet die vollständige Nachbarschaft; Adaptive Select kombiniert eine günstige Vorauswahl mit vollständiger RGB-Suche in schwierigen Regionen. Beide verbinden Filter und Refinement in einem kleinen Renderpass. Original, Performance, Balanced, Quality und Performance+ mit IDs 0–4 bleiben als eigene Referenzen erhalten.
+
+Die Pipeline bietet zusätzlich einzeln schaltbare, standardmäßig ausgeschaltete Experimente: Reader handoff, Stable source clock und – bei aktivierten GPU Fences – Hybrid buffer retirement. GPU Detector Reduction und sämtliche bisherigen Diagnose-/Experimentoptionen bleiben erhalten. Die dauerhafte APK-Signatur wird weiterverwendet; ein verschlüsseltes lokales Backup des bestehenden Keystores wurde nach gesonderter Freigabe erstellt.
+
+Bestätigt sind automatisierte Logik-, Qualitäts-, Kompilierungs- und Signaturprüfungen. Nicht bestätigt sind neue Pixel-FPS, p95-Displayabstände, Temperatur, Energiebedarf, Eingabelatenz und reale Stream-/Surface-Stresstests. Es fand in dieser Runde kein Gerätezugriff und keine PS5-Verbindung statt. Die Hardwareziele 58–60 echte FPS und möglichst 16,67-ms-Abstände bleiben zur Abnahme am Pixel offen.
+
+2. Priorisierung anhand der vorhandenen Hardwaremessungen
+
+Die folgenden Angaben stammen vom Auftraggeber und wurden hier nicht neu gemessen: Original 57,11 FPS; Performance+ 50,96; Fences 46,87; Detector 51,89; Fences+Detector 48,79; alle drei Experimente 48,93; Detector+Fusion 51,60; Detector+Profiling 52,05. Wegen nicht identischer Szenen sind kleine Unterschiede keine gesicherten Gewinne. Der bevorzugte verbesserte Vergleich bleibt der synchrone Performance+-Pfad mit Detector Reduction.
+
+Die invasive Stufenmessung priorisiert Vektorfilter (7,618 ms) und Refinement (4,561 ms), gefolgt von Rekonstruktion (5,442 ms), Luma (4,085 ms), Matching (3,053 ms) und Analyse (1,301 ms). Die Summe von 26,06 ms ist keine reguläre GPU-Gesamtzeit. Sie enthält bewusst eingeführte Synchronisation. Regulär wurden 16,839 ms CPU-Wallzeit, p95 22,607 ms und Maximum 33,894 ms beobachtet. Deshalb zielt diese Runde auf weniger redundante Arbeit auch im teuren Fall sowie auf rechtzeitige Bildübernahme. Aus Texture-Tap-Zahlen werden keine FPS oder Millisekunden vorhergesagt.
+
+Fast alle geplanten Zwischenbilder gelangen im synchronen Referenzpfad an EGL (1472 von 1483). Fehlende Ausgabe entsteht somit häufig schon vor der Planung. Im Fence-Test wurden dagegen 953 von 2556 geplanten Zwischenbildern verworfen: 443 noch GPU-pending, 510 erst bei einem verspäteten Poll bereits fertig. Die zweite Zahl beweist keinen rechtzeitigen GPU-Abschluss.
+
+3. Vollständige Bewegungsfilteranalyse und untersuchte Varianten
+
+Ausgangspunkt: Der Mobile-Filter liest fünf vollständige Donorvektoren pro Richtung. Für jeden Kandidaten bewertet er vier RGB-Patchpositionen in beiden externen Quellen. Obwohl sich der Quellpatch innerhalb derselben Zelle nicht ändert, wurde er für jeden Kandidaten erneut gelesen. Der anschließende Refinement-Pass liest ihn nochmals. Das ist eine konkret entfernbare Quellcode-Redundanz; der Matching-Pass allein ist nach den vorhandenen Daten nicht der Hauptengpass.
+
+A – hierarchische Auswahl, Adaptive Select:
+Vier Nachbardonoren werden zunächst anhand kleiner vorhandener Luma-Texturen, lokaler Vektordispersion und Kantenunterschiede bewertet. Der eigene Vektor erhält stets echte RGB-Evidenz. Bis zu zwei günstige Nachbarn kommen in die RGB-Auswahl. Bei hohem RGB-Residuum, Bewegungsdiskontinuität oder Bildkante fällt der Shader auf alle relevanten RGB-Donoren zurück. Schwierige Farbkorrespondenz wird nicht pauschal durch Luma ersetzt. Regional bereits glatte, ausreichend gute Korrespondenzen können die zusätzliche Kreuzverfeinerung überspringen; schwierigere Bereiche behalten sie.
+
+Eine erste Version mit Kandidaten-/Score-Arrays erhöhte Compiler-/Registerdruck und verursachte auf dem lokalen Shader-Testpfad lange Übersetzungszeiten. Sie wurde durch skalare Top-2-Auswahl ersetzt; im Produktionsprofil sind ungenutzte Forschungszweige zur Compile-Zeit entfernt. Die Datenabhängigkeit bleibt: Mali kann divergierende Pfade gemeinsam ausführen, wodurch eine rechnerisch kleinere Auswahl auf Hardware nicht zwingend schneller wird. Dieses Profil ist deshalb separat experimentell verfügbar.
+
+B – vollständige RGB-Suche mit wiederverwendetem Quellpatch, Adaptive RGB:
+Vier Quell-RGB-Werte je Richtung werden einmal geladen und für sämtliche Donor- und Refinement-Kandidaten wiederverwendet. Alle fünf Donoren und die bisherige bedingte Kreuzverfeinerung bleiben erhalten. Filter und Refinement laufen in einem Shader; die RGBA8-Quantisierung des bisherigen Zwischen-Render-Targets wird ausdrücklich nachgebildet. Erst damit bleiben die bekannten Performance+-Werte erhalten. Ohne diese Grenze war die anfangs untersuchte Fusion qualitativ leicht anders. Dies ist die konservativere neue Qualitätsreferenz.
+
+C – Matcher-Informationen wiederverwenden:
+Der experimentelle MATCH_META-Zweig des feinsten Matchers schreibt Kreuzsuch-Kosten und Abstand zum zweitbesten Kreuzkandidaten über MRT in ein zusätzliches RGBA8-Target. Der Forschungsfilter nutzt diese zusammen mit RGB-Residuum und Nachbarschaftskonsistenz. Diese Information beschreibt die Kreuzsuche, nicht automatisch die nachfolgend subpixel-/Nullvektor-korrigierte endgültige RGB-Korrespondenz. Eine solche Unsicherheit muss konservativ behandelt werden.
+
+Die Variante wurde mit den echten Produktions-Matcher-/Filterquellen im Testkorpus ausgeführt. Sie lieferte dort keinen zusätzlichen Qualitätsnutzen gegenüber der vorsichtigen Auswahl. Ein separates Target, zusätzliche Schreib-/Lesezugriffe, FBO-Anbindung und Registerkosten wären nötig; ein nachgewiesener Hardwarevorteil fehlt. Sie bleibt als reproduzierbare Forschungsvariante im Harness und wird im APK für die neuen Profile nicht aktiviert. Der normale Matcher erzeugt kein neues MRT-Target.
+
+D – robuste sparsame räumliche Donorauswahl:
+Eine Variante mit nur dem günstigsten Nachbardonor plus RGB-Prüfung wurde tatsächlich ausgeführt. Sie kann einzelne Entwicklungsszenen verbessern, verschlechtert jedoch den zusätzlichen Validierungskorpus gegenüber Performance+ und ist in mehreren bekannten Bewegungsszenen schlechter. Sie wird nicht als App-Profil angeboten. Eine ausschließlich Luma-basierte Suche oder generelles Abschalten der Verfeinerung wird ebenfalls nicht zum Standard.
+
+Weitere bewertete Möglichkeiten:
+- Der Matcher besitzt bereits hierarchischen Suchradius und parabolische Subpixelverfeinerung. Diese Ergebnisse erneut durch einen großen Vollfarbsuchraum zu ersetzen wäre zusätzliche Arbeit.
+- Zeitlich transportierte Vektorkandidaten benötigen belastbare Quellbildzuordnung und Schutz bei Schnitten, Verlusten und mehreren Ebenen. Die bestehende geschützte Confidence-Historie bleibt; eine ungeprüfte Übernahme alter Vektoren wird nicht eingeführt.
+- Ein schneller Vollauflösungspfad allein aufgrund grober Block-Confidence kann dünne Strukturen/Objektgrenzen übersehen. Eine solche Approximation wird ohne positive Validierung nicht eingesetzt.
+
+4. Theoretische Verarbeitungskosten – keine Hardwarezeiten
+
+Alle Zahlen gelten pro Vektorzelle, beide Richtungen zusammen, vier RGB-Patchpositionen, alle Qualitätsfeatures an, Adaptive Load aus. Datenabhängige Grenzen sind keine GPU-Instruktionszähler.
+
+Variante | externe RGB/OES-Patch-Taps | kleine Texturen / Risiken | Filter+Refinement-Pässe | neue dauerhafte RTs
+Performance+ | 80 Filter + 16 bis 80 Refinement = 96 bis 160 | vorhandene Flow/Luma; zwei Passgrenzen | 2 | 0
+Adaptive RGB | 48 Donorauswahl + 8 Quantisierungs-Recheck + 0 bis 32 Kreuzsuche = 56 bis 88 | vier RGB-Referenzen je Richtung länger live; Compilerregister prüfen | 1 | 0
+Adaptive Select | etwa 24 bis 88, je nach Duplikaten, Auswahl und Rückfall | bis zu 64 zusätzliche günstige Luma-Patch-Taps plus Guides/Flow-Nachlesen; Verzweigungen | 1 | 0
+Matcher-Studie | Auswahl datenabhängig; kein behaupteter Netto-Gewinn | MRT-RGBA8, ca. 32.640 Byte bei 120x68 Vektorzellen, zusätzliche R/W-/FBO-Kosten | 1 Filter; Matching mit MRT | 1 im Harness
+Sparsame räumliche Studie | weniger Kandidaten | dokumentierte Qualitätsverluste | 1 | 0
+
+Für Adaptive RGB sinkt die theoretische maximale externe Patch-Abfragezahl von 160 auf 88 (45 %). Im Fall ohne Kreuzsuche sind es 96 auf 56. Registerbelegung, Texture-Cache, Treiberoptimierung, Verzweigungen und Tile-Rendering bestimmen, was davon auf Mali ankommt. Es gibt keine gemessene 45-%-Zeitersparnis.
+
+Bei einem regulären neuen Quellbild, wiederverwendeter vorheriger Luma-Pyramide und aktiver Analyse hat Performance+ typischerweise drei Luma-, drei Matching-, zwei Filter-/Refinement-, einen Analyse- und einen Rekonstruktionspass: zehn Rasterpässe. Die neuen Profile benötigen neun. Detector-Reduktion, Referenzkopie, Original-Blit und EGL-Präsentation sind hier absichtlich nicht mitgerechnet. Kalte/fehlende Referenzen können weitere Pyramidenarbeit erfordern. Es entfällt ein kleiner FBO-Pass; es entsteht kein neues vollaufgelöstes Target.
+
+5. Vollauflösungsrekonstruktion
+
+Die neuen Profile behalten beide inversen Warp-Korrekturen, native 1080p-RGB-Abfragen, Maskeninterpretation und räumliche Behandlung bei. Die unverschobene spätere RGB-Quelle wird erst gelesen, wenn ihr exakt berechnetes Fallback-Gewicht größer als null ist. Ein nativer RGB-Wert für Sichtbarkeit/Agreement wird innerhalb der vorhandenen Entscheidung wiederverwendet. Es gibt keine globale Weichzeichnung, reduzierte Ausgabeauflösung oder abgesenkte Präzision.
+
+Damit bleiben zwei notwendige gewarpte OES-Samples pro Pixel und ein bedarfsabhängiges drittes. Ein Compiler kann bedingte Abfragen trotzdem vorziehen/flatten; der reale Gewinn ist unbekannt. Die neuen Shader werden gegen die bisherige mobile Rekonstruktion mit denselben Flows/Masks verglichen. Über den erweiterten Korpus sind Unterschiede höchstens ein 8-Bit-Kanalwert pro Pixel zulässig; die gemessenen Qualitätsaggregate der neuen Profile bleiben hier gleich zu Performance+.
+
+6. Luma-Pyramide und Detector
+
+Die vorhandenen zwei Pyramiden-Sätze werden bereits per eindeutigem AImage-Serial wiederverwendet: Eine vormals aktuelle Pyramide wird beim folgenden Paar zur Referenz. Neu dokumentiert der gepinnte Abschnitt luma_cache Builds und Cache-Hits. Er zeigt auf dem Gerät, ob ausgelassene/ersetzte Quellen diese Wiederverwendung verhindern. Ein pauschales erneutes Berechnen beider Pyramiden wurde nicht eingeführt.
+
+Detector-Samples sind Video-Range-Punktproben an jeder vierten Quellposition. Matcher-Luma besteht aus gefilterten 4x4-Flächenmitteln an anderen Samplepositionen. Die Texturen sind deshalb nicht austauschbar. Eine kombinierte Repräsentation wäre technisch möglich, würde aber ein größeres Mehrkanal-Target/zusätzliche Punktproben und Pyramidenarbeit auch für später nicht interpolierte Quellen verlangen. Ohne nachgewiesenen Netto-Vorteil wird diese zusätzliche Bandbreite nicht als Standard implementiert. Die Profile verändern weder Detector-Abtastung noch Schwellwerte. GPU Detector Reduction bleibt separat schaltbar, liefert das aktuelle Frame-Ergebnis und besteht die bisherigen Integer-/Klassifikationsprüfungen.
+
+7. Decoder-/Reader-Ursache und konsistente Übergabediagnostik
+
+Im vorhandenen Code zählt decoded bereits nach dequeue_output_buffer. Erst danach wird – abhängig von Sichtbarkeit und Fehlerstatus – release_output_buffer ausgeführt. Der Reader-GL-Thread fragt Bilder dagegen erst ab, wenn Detector, synchrone GPU-Arbeit, Slot-Warten und Buffer-Freigaben es zulassen. Callback-Zahlen sind Weckhinweise, keine eindeutige Bildanzahl; mehrere Callback-Ereignisse werden absichtlich zusammengefasst. acquireNextImage wird bisher wiederholt aufgerufen und ältere noch nicht verarbeitete Images werden explizit ersetzt. Ein bloßer Wechsel auf acquireLatestImage würde dieses Verwerfen teilweise unsichtbar machen.
+
+Die vorherigen Codec-Zähler konnten über mehrere GL-Kontexte/Senkenabschnitte laufen, während das Reader-Ledger pro Kontext neu begann. Zudem unterdrückte die alte while-let-Schleife die Unterscheidung zwischen leerem Reader, maxImages und einem echten Acquire-Fehler. Zusammen mit Hidden-/Release-Zuständen und offenen Bildern am Fensterrand erklärt das, warum decoded minus reader_acquired kein bestätigter Verlustzähler war.
+
+Die konkrete selbst verursachte Engstelle ist die gekoppelte Übernahme auf dem synchron wartenden GL-Thread. Android dokumentiert, dass bei zu langsamer Image-Übernahme/-Freigabe der Producer blockieren oder Bilder verwerfen kann. Welche der alten Differenzen (z.B. 190 bei Performance+ mit Detector) exakt im Treiber, durch Fensterränder oder in einem anderen Abschnitt entstand, lässt sich aus den alten Aggregaten nicht rekonstruieren. Das wird ausdrücklich nicht als bereits aufgeklärter Decoderverlust ausgegeben. Quelle: https://developer.android.com/reference/android/media/ImageReader
+
+Neu: Ein pro Codec-/Reader-Kontext zurückgesetztes TransferLedger verfolgt denselben Codec-PTS an allen beobachtbaren Übergängen: decoded, render_start, rendered_ok, hidden, render_failed, acquired, superseded, processed, import_failed und stopped_unprocessed. Ereignisse können sich zwischen Release-Rückkehr und Reader-Thread überholen; der Status wird über Bits derselben PTS zusammengeführt statt aus der Reihenfolge geraten. Es gibt maximal 256 PTS-Einträge und 96 Trace-Zeilen. Herausgefallene unaufgelöste Fälle bleiben als evicted_unresolved sichtbar.
+
+Die Decoderbilanz unterscheidet routende und freigebende offene Arbeit:
+ decoded = hidden + rendered_ok + render_failed + route_pending + release_pending_total
+Aus Reader-Erwerb werden verarbeitet, explizit ersetzt, Importfehler, geordneter Stopp und noch gehaltene/offene Images unterschieden. rendered_not_yet_acquired und age_over_100ms_unknown bleiben Beobachtungen, keine automatisch bewiesenen Verluste. End-Snapshots werden nach Worker-/GL-Abbruch geschrieben. Prozess-AU-Eingang und ältere kumulative Videozähler behalten ihre separate Zeitbasis.
+
+Die Medien-ID ist der ins Codec-Input geschriebene Zeitpunkt relativ zur Senkenepoch. AImage liefert ihn in Nanosekunden; /1000 ergibt dieselbe PTS-ID. Sie ist kein absoluter Compositor-Displayzeitpunkt. Decode-/Acquire-Beobachtungszeiten stammen aus derselben Senkenepoch. fps_net/fps_generated/fps_presented bleiben die kurzen bisherigen Statistikfenster; EGL-Einreichung wird weiterhin nicht mit Sichtbarkeit verwechselt.
+
+8. Neuer Reader-Handoff und Acquire-Fences
+
+Referenz:
+ Codec-Output -> Reader-Queue -> derselbe GL-Thread: Acquire, Detector, GPU, Slot-Warten
+
+Separates Experiment:
+ Codec-Output -> Reader -> Acquisition-Worker -> ein unverarbeitetes Image im Latest-Slot
+                                            -> GL-Thread: Import, Detector, Generation, EGL
+
+Der Worker übernimmt ohne GL-Zugriff genau ein exklusiv besessenes, fertig erwerbbares AImage in einen Mutex-geschützten Ein-Bild-Slot. Ein neueres Bild ersetzt ausschließlich ein noch nicht vom GL-Thread genommenes Bild. Ein bereits konsumiertes Held-/Retirement-Bild wird niemals vom Worker freigegeben. Ersetzungen erhalten PTS und Grund; maxImages bleibt 6 im synchronen bzw. 8 im Fence-Modus. Es gibt keine wachsende Mehrbildqueue und keinen zusätzlichen vollständigen CPU-Frame.
+
+Die Übernahme verwendet acquireNextImageAsync. Ein gelieferter Producer-Acquire-FD wird außerhalb des GL-Threads in bis zu 2-ms-Pollschritten abgewartet, bevor Bildmetadaten oder GPU-Zugriff erfolgen. Bei Abbruch/Fehler gehen Image und derselbe noch offene Fence gemeinsam über AImage_deleteAsync zurück. Ein ausstehender Producer-Fence wird nicht als fertiges Bild behandelt oder einfach weggeworfen. Handles, noch wartende Handles, Abbrüche vor Ready und Fence-Fehler werden separat gezählt; die letzten 256 echten Acquire-Wartezeiten liefern Median/p95/Maximum.
+
+NDK-Vertrag: Async-Acquire erfordert das Abwarten des zurückgegebenen Fence vor Zugriff; deleteAsync erlaubt die Rückgabe mit Release-FD. Quelle: https://developer.android.com/ndk/reference/group/media
+Die eigene Rust-Send-Hülle umfasst nur exklusiv besessenes AImage ohne geliehene Plane-/Hardwarebuffer-Ansichten oder GL-Objekte. Der Reader bleibt bis nach beiden Threads erhalten. Die AOSP-Implementierung schützt Bild-/Reader-Abschluss mit Mutexen; Quelle: https://android.googlesource.com/platform/frameworks/av/+/master/media/ndk/NdkImage.cpp
+
+Die Abbruchpolitik wird mit tatsächlich im Worker verwendetem Besitz-Helfer getestet: Während Pending bleibt der Besitzer erhalten, Cancelled/Failed geben den Besitzer zurück, Ready erlaubt den Zugriff. Native Fence-/Treiberfunktion, Context-Loss und reale Stop-Latenz müssen dennoch am Gerät bestätigt werden. Die 2 ms begrenzen den eigenen Pollschritt, nicht jede native Treiber-/Kontextoperation.
+
+9. Pacing und Gap-Behandlung
+
+Ein wesentlicher Befund: Die bisherigen Pacer-Zeitpunkte stammen aus Input-Eintritt/Ankunft nach Lag-Korrektur, nicht aus einem stabilen Medienraster. Jitter kann damit ein benachbartes 30-FPS-Paar außerhalb der 45-ms-Grenze erscheinen lassen. Ein tatsächlich übersprungenes Reader-Quellbild kann dagegen ebenfalls einen zu großen Gap erzeugen. Diese beiden Fälle dürfen nicht durch pauschales Erhöhen von MAX_GAP_US vermischt werden.
+
+Stable source clock ist deshalb separat opt-in. Sie lernt die Zeit pro Transport-Frameindex aus einer begrenzten Medianhistorie, berücksichtigt u16-Wrap und benötigt zunächst fünf brauchbare Beobachtungen. Die PTS-ID bleibt unverändert für Codec/Latenz/Zuordnung; nur die Pacer-Zeitbasis kann auf den rekonstruierten Quellindex-Takt wechseln. Fehlende Indices behalten ihr Vielfaches des Abstands. Große Sprünge, gleiche Indices oder unbrauchbare Zeitfolgen setzen die Schätzung zurück. Neue Metadaten werden vor ihrer PTS-Veröffentlichung mit Release/Acquire-Ordnung publiziert.
+
+Der Jittertest prüft sowohl die vermiedene falsche Ablehnung als auch die weiterhin korrekte Ablehnung eines fehlenden Quellbilds: 33,33-ms-Nachbarn bleiben Nachbarn, ein Zwei-Frame-Gap bleibt etwa 66,67 ms. MAX_GAP_US bleibt 45.000; Interpolationszeitpunkt bleibt die Mitte der tatsächlichen gewählten Endpunkte. Cadence-, Repeat-, Cut-, Still- und Überlastschutz bleiben erhalten. Dieses Verfahren setzt einen brauchbaren Transportindex und ungefähr stabile Cadence voraus; Wechsel der Rate und reale Ankunftsfolgen gehören in den Gerätetest.
+
+10. Fence-Architektur und Hybridmodus
+
+Die vollständige asynchrone Präsentation bleibt als Vergleich vorhanden. Die vorliegenden Messungen zeigen dafür ausdrücklich keinen Vorteil. Ihre Planung erfolgt früher als beim synchronen Pfad: Eine kurze Befehleinreichung ist noch kein GPU-Abschluss; an einem nah geplanten Slot kann später entweder GPU-pending oder erst verspätet Ready beobachtet werden. Die alten Zähler erlauben keine exakte rückwirkende Fertigstellungszeit. Es wird keine neue verlässliche GPU-Abschlusszeit erfunden und keine pauschale Deadline-Vergrößerung eingebaut.
+
+Hybrid buffer retirement trennt die beiden Fragestellungen: Die Interpolation wird wie in der erfolgreichen synchronen Referenz abgeschlossen, bevor dieselbe Slotplanung läuft. Nur die AImage-/EGLImage-/Textur-Freigabe verwendet die begrenzte Retirement-Fence-Queue. Somit wird der potenzielle Reader-/Buffer-Lebensdauervorteil ohne die problematische frühe Zwischenbildplanung isoliert testbar. Der Hybridmodus braucht zusätzlich aktivierte Experimental GPU fences; mit Fences aus bleibt die synchrone Referenz aktiv.
+
+Die Queue hält höchstens zwei gesunde Retirement-Einträge, pollt und verwendet begrenzte Warte-/synchrone Backpressure-Fallbacks. Bei erkanntem Kontextverlust wird auch dann an Retirement übergeben, wenn der aktive Fence-Modus bereits auf synchron zurückgesetzt wurde; Besitzer bleiben bis zum Kontextabbau erhalten. Vor gesundem EGL-Unbind/Destroy wird noch ausstehende GL-Arbeit abgeschlossen. Startfehler des Acquisition-Workers bzw. GL-Kontexts beenden den Worker über ein separates Stop-Flag; sie stoppen nicht versehentlich den danach möglichen direkten Decoder-Fallback.
+
+Eine weitere bestätigte Runde-3-Unstimmigkeit wurde korrigiert: Der Fusion-Schalter aktivierte Refinement im Mobile-Filter, ließ den separaten Refinement-Pass aber weiterlaufen. Jetzt entfällt dieser Pass bei aktivierter Fusion tatsächlich. Der normale Performance+-Referenzpfad mit Fusion aus bleibt unverändert. Deshalb müssen alte Fusion-Hardwarewerte als Werte des früheren doppelten Passpfads behandelt werden.
+
+11. Erweiterter Qualitätskorpus und Regressionen
+
+Die bisherigen neun Szenen samt Rohmesswerten bleiben erhalten. Zusätzlich gibt es sechs festgelegte Entwicklungsszenen und zwölf Validierungsszenen mit jeweils drei aufeinanderfolgenden Paaren: insgesamt 54 zusätzliche Paare. Kontinuierliche Szenenfunktionen mit 2x2-Sampling liefern echte Zwischenzeit-Ground-Truth. Abgedeckt sind verschiedene Geschwindigkeiten/Richtungen, Subpixel/Diagonalbewegung, dünne helle und kontrastarme Linien, Gitter, Vegetation, ähnliche Luma mit anderer Farbe, repetitive Muster, Gegenbewegung, drei Ebenen, Disocclusion und Bewegungsumkehr. Die Validierungsstruktur/-parameter wurden nicht zum Einstellen zusätzlicher Schwellen benutzt.
+
+Gemessen werden RGB-MAE, Objekt-/Bildkanten-MAE, bekannte dünne Strukturen, bekannte Disocclusion-Masken, ein Kanten-Gradientenfehler als Doppelkonturen-Proxy und die Änderung des Fehlers zwischen aufeinanderfolgenden Paaren. Letzteres ist nicht bewegungskompensiert und kein vollständiges menschliches Flimmermaß. Nicht vorhandene Regionen liefern null/unavailable statt scheinbar perfekter Nullfehler.
+
+Im alten Sechs-Szenen-Vergleich bleiben Performance+ und beide neuen Profile bei derselben mittleren MAE und derselben Fehlerreduktion von 10,0634 % gegenüber Original. Der stärkere bisherige Performance-Pfad behält 14,5842 %. Das ist keine neue Qualitätssteigerung gegenüber Performance+, sondern erhaltene Qualität bei geändertem Arbeitsumfang.
+
+Auch im zusätzlichen Korpus stimmen die Aggregate der beiden neuen Profile hier mit Performance+ überein; Adaptive RGB besteht zusätzlich den engen direkten Pixelvergleich. Trotzdem gibt es bekannte Schwächen: Im Validierungsmittel sind Performance+-Grenzfehler und Thin-MAE teilweise schlechter als Original (z.B. Thin-MAE 70,6461 gegenüber 69,4914). Balanced/Quality sind im neuen Validierungsmittel besser als Performance+. Diese Regressionen werden nicht durch den Durchschnitt der sechs alten Szenen versteckt. Alle pro-Szene-/Paarwerte und weiteren Varianten stehen vollständig im JSON. Bei Richtungswechseln kann der wahre Mittelpunkt aus zwei Endpunkten prinzipiell nicht eindeutig rekonstruierbar sein; eine beliebige Ground-Truth-Abweichung wird deshalb nicht als heilbarer Algorithmusfehler versprochen.
+
+Die Programme verwenden Produktionsshader, lediglich externe OES-Sampler werden für WebGL2 durch normale RGB-Testtexturen ersetzt. Ausführung erfolgt mit SwiftShader und ist kein Mali-Performancebenchmark. Der Harness gibt Ressourcen zwischen Fällen frei, entfernt alte Ergebnisdateien vor Start und lässt bei Timeout/Fehler keine alten Zahlen als frischen Erfolg stehen. Die Arrays der ersten Select-Implementierung wurden durch skalare Auswahl ersetzt; der endgültige lokale Korpus ist erfolgreich.
+
+12. Permanente Signatur, reguläre Updates und Backup
+
+Application-ID dev.couchjet.android, der vorhandene öffentliche Zertifikatpin, die vier bestehenden Signatur-Secrets und der globale Ref android-version-counter bleiben erhalten. Es wurde kein neuer APK-Keystore erzeugt. Alle signierenden Jobs benutzen weiterhin dieselbe Serialisierung und den globalen monotonen Zähler; PR-Prüfungen haben Leserechte ohne Signatur-Secrets. Nur manuell ausgewählte Backup-Dispatches verwenden den getrennten Backupjob mit contents: read. Bei gewöhnlichen APK-Pushes wird dieser Job übersprungen.
+
+Neue Pref-Schlüssel starten mit false. Bestehende Profilnamen/-IDs, Konsolen, PS5-/Account-Registrierung und Controller-/Bilddaten werden nicht migriert oder gelöscht. Die APK ist zum regulären Update über Runde 3 vorgesehen: nicht vorher deinstallieren. Zertifikat und höherer VersionCode werden am echten Build geprüft. Ein realer Update-/Datenvergleich auf dem Pixel steht noch aus.
+
+Im bisherigen Arbeitsbereich war kein verschlüsseltes Keystore-Backup vorhanden. Nach der ausdrücklichen zusätzlichen Freigabe wurde der bestehende Keystore im manuellen Actions-Job gegen den Pin geprüft und samt Zugangsdaten für einen lokalen RSA-4096-Backup-Empfänger mit AES-256-GCM und RSA-OAEP/SHA-256 verschlüsselt. Nur das verschlüsselte Ergebnis wurde heruntergeladen. Der private Backup-Empfänger liegt lokal als mit dem ausschließlich lokal eingegebenen Passwort geschützte PKCS#8-Datei vor (AES-256-CBC, PBKDF2/SHA-256, 600.000 Iterationen). Der bestehende Signierschlüssel und die Secrets wurden nicht geändert. Temporärer JKS-Cleanup lief erfolgreich; das verschlüsselte Actions-Artefakt ist auf einen Tag befristet.
+
+Beide verschlüsselten Dateien und die Wiederherstellungsanleitung gehören auf ein eigenes Offline-Medium; die lokale Ablage allein ist noch kein physisch getrenntes Backup. Das lokale Prüfskript entschlüsselt standardmäßig nur im Speicher und kontrolliert den JKS-Zertifikatpin. Nur ein explizites -Destination schreibt Klartext außerhalb eines Git-Checkouts. Der tatsächliche lokale Entschlüsselungsstatus wird im abschließenden Prüfstatus angegeben. Private Werte wurden nicht im Repository, Chat oder Protokoll veröffentlicht. Ein eigener Update-Feed wurde nicht eingerichtet.
+
+13. Prüfungen und offene Abnahme
+
+Finale Media-Tests: 121 erfolgreich, einschließlich vorhandener Pacing-/Überlast-/Recovery-, Detector-, Lifecycle- und Retirementtests sowie neuer Quellzeit-, Transferbilanz-, Ein-Bild-Besitz- und Acquire-Abbruchtests. Hosttests simulieren keine Mali-/MediaCodec-Treiber. Der Workspace enthält weiterhin vier bereits an der Ausgangsbasis bekannte Windows-Umgebungsfehler, die ausdrücklich ausgeschlossen wurden:
+ h264_8bit_decodes_to_nv12
+ hevc_8bit_decodes_to_nv12
+ hevc_10bit_decodes_to_p010
+ search_refused_means_pin_screen_closed
+Fünf vorhandene Tests bleiben ignoriert. Der vollständige unbereinigte Workspace wird nicht als ausnahmslos grün bezeichnet.
+
+Befehle:
+ cargo test --workspace --locked -- --skip h264_8bit_decodes_to_nv12 --skip hevc_8bit_decodes_to_nv12 --skip hevc_10bit_decodes_to_p010 --skip search_refused_means_pin_screen_closed
+ cargo clippy --workspace --all-targets --locked -- -D warnings
+ cargo clippy -p rp-media --target aarch64-linux-android --locked -- -D warnings
+ node tools/framegen/run.mjs
+ node --test tools/android/backup_key.test.mjs
+ python -m unittest discover -s tools/android -p 'test_*.py'
+
+Die drei Backup-Kryptotests prüfen Roundtrip ohne Klartextartefakt, manipulierte Daten/Metadaten und ungültigen Empfänger. Die sechs vorhandenen VersionCode-Tests bleiben erhalten. Kotlin testDebugUnitTest prüft auch neue ausgeschaltete Standardwerte, Persistenz und das Beibehalten des alten Performance+-Profils. Actions baut die tatsächliche ARM64-Release-APK samt Rust-NDK-Bibliothek und prüft Signatur, Zertifikat, Paket, zugeteilte Version und Cleanup.
+
+Der zusätzliche Repositoryprüfer deslop-please war nicht installiert. Apple-/Gesamtrelease-Workflow, Hardware-Stop-/Surface-/Context-Loss-Stresstests, thermischer Dauerlauf, physischer Datenerhalt und Audio-/Controller-/Netzwerkregressionen wurden nicht real ausgeführt. Die Testmatrix nennt diese Abnahme explizit. Neue GPU-Timer-Entwicklung fand nicht statt; die vorhandene invasive Diagnose bleibt unverändert verfügbar.
+
+14. Vollständige Vergleichsübersicht
+
+Alter Sechs-Szenen-Korpus, Original-MAE: 22.336415816
+Profil 1: MAE 19.078829188, Fehlerreduktion 14.584196 %
+Profil 2: MAE 19.758873211, Fehlerreduktion 11.539643 %
+Profil 3: MAE 20.032171202, Fehlerreduktion 10.316089 %
+Profil 4: MAE 20.088612528, Fehlerreduktion 10.063402 %
+Studie 0: MAE 20.088612528, Fehlerreduktion 10.063402 %
+Studie 1: MAE 20.088612528, Fehlerreduktion 10.063402 %
+Studie 2: MAE 20.088612528, Fehlerreduktion 10.063402 %
+Studie 3: MAE 21.006561348, Fehlerreduktion 5.953750 %
+
+Zusätzlicher Korpus: gleichgewichtete Mittel der anwendbaren Paarwerte (kein gepoolter Flächenfehler).
+Split | Variante | RGB-MAE | Grenze | Dünn | Disocclusion | Gradientenproxy | Zeitlicher Fehlerdelta
+development | original | 23.928924 | 31.765940 | 55.259193 | 49.817377 | 40.840195 | 43.015962
+development | performance | 22.248629 | 31.297737 | 52.702700 | 51.224399 | 40.906003 | 39.954259
+development | balanced | 22.459511 | 32.131473 | 52.806237 | 51.886609 | 41.192708 | 40.364191
+development | quality | 22.499371 | 32.062244 | 52.577425 | 51.746536 | 41.291921 | 40.393576
+development | performance_plus | 22.645908 | 31.462768 | 52.361155 | 51.064789 | 40.903788 | 40.389888
+development | hierarchical | 22.645908 | 31.462768 | 52.361155 | 51.064789 | 40.903788 | 40.389888
+development | adaptive_rgb | 22.645908 | 31.462768 | 52.361155 | 51.064789 | 40.903788 | 40.389888
+development | matcher_assisted | 22.645908 | 31.462768 | 52.361155 | 51.064789 | 40.903788 | 40.389888
+development | spatial_study | 22.452312 | 31.279452 | 53.067645 | 51.455515 | 40.739310 | 40.201981
+validation | original | 21.504319 | 42.547597 | 69.491421 | 39.763712 | 47.783368 | 35.518486
+validation | performance | 19.280853 | 41.348817 | 70.410386 | 34.748666 | 47.357635 | 32.075812
+validation | balanced | 18.357681 | 40.909365 | 69.754677 | 32.744517 | 46.829683 | 30.202130
+validation | quality | 18.221776 | 40.777295 | 69.394790 | 32.594580 | 46.697835 | 29.997321
+validation | performance_plus | 19.986928 | 42.643760 | 70.646073 | 36.778694 | 48.095859 | 32.804386
+validation | hierarchical | 19.986928 | 42.643760 | 70.646073 | 36.778694 | 48.095859 | 32.804386
+validation | adaptive_rgb | 19.986928 | 42.643760 | 70.646073 | 36.778694 | 48.095859 | 32.804386
+validation | matcher_assisted | 19.986928 | 42.643760 | 70.646073 | 36.778694 | 48.095859 | 32.804386
+validation | spatial_study | 20.692751 | 42.823674 | 70.596020 | 37.751380 | 48.166963 | 33.887884
+
+Regressionen sind pro Variante/Paar im JSON unter regressions ausgeschrieben. Hier die Zahl schlechterer Paar-MAE gegenüber Performance+:
+original: 37 von 54
+performance: 18 von 54
+balanced: 17 von 54
+quality: 16 von 54
+performance_plus: 0 von 54
+hierarchical: 0 von 54
+adaptive_rgb: 0 von 54
+matcher_assisted: 0 von 54
+spatial_study: 33 von 54
+
+15. Verifizierter finaler Build und lokale Sicherung
+
+APK-Code: eaf60300f597952b07567617e3d2aaa76ac80010
+Actions: https://github.com/neocromicon/couchjet/actions/runs/47119991806
+Alle Build-/Signatur-/Cleanup-Schritte: success
+Kotlin testDebugUnitTest und Android-Rust-NDK-Release: success
+Run 47116523543: versionCode=218467977, certificate=e59c399599c2109a48984ba66b1b1b0d5cf9c43bf44ada8533b6837c747e3cc6
+Run 47119991806: versionCode=218469182, certificate=e59c399599c2109a48984ba66b1b1b0d5cf9c43bf44ada8533b6837c747e3cc6
+Installierte Runde 3: 218460877
+Finale APK-Größe: 30624610 Byte
+Finale APK-SHA-256: 7d46fee2ac2061801ee6f91e015e7f556415cc217f0983fd7af8166cc06bf0fd
+726 Workspace-Tests bestanden, 5 ignoriert, 4 bekannte Ausnahmen; Host-/Android-Clippy erfolgreich.
+
+Backup-Run https://github.com/neocromicon/couchjet/actions/runs/47114645000 war erfolgreich. Beide verschlüsselten Dateien wurden heruntergeladen und die tatsächliche lokale Entschlüsselung samt bestehendem JKS-Zertifikat erfolgreich geprüft. Kein lokaler Klartextschlüssel geschrieben. Der anfangs generische Passwortfehler entstand durch eine PowerShell-Automatikvariable im Dialog und wurde korrigiert; Passwort und Signierschlüssel blieben unverändert. Ein Offline-Medium muss der Benutzer anschließend selbst mit dem verschlüsselten Paket bestücken.
+
+16. Dateien und Commits
+
+M	.github/workflows/android-build.yml
+M	apps/android/app/src/main/kotlin/dev/couchjet/android/AppSettings.kt
+M	apps/android/app/src/main/kotlin/dev/couchjet/android/NativeWindow.kt
+M	apps/android/app/src/main/kotlin/dev/couchjet/android/Settings.kt
+M	apps/android/app/src/main/kotlin/dev/couchjet/android/StreamActivity.kt
+M	apps/android/app/src/test/kotlin/dev/couchjet/android/FrameGenerationSettingsTest.kt
+M	crates/rp-ffi/src/lib.rs
+A	crates/rp-media/src/acquire_wait.rs
+M	crates/rp-media/src/android/framegen.rs
+M	crates/rp-media/src/android/gl.rs
+A	crates/rp-media/src/android/handoff.rs
+M	crates/rp-media/src/android/mod.rs
+M	crates/rp-media/src/android/profiling.rs
+A	crates/rp-media/src/android/shaders/adaptive_filter.frag
+A	crates/rp-media/src/android/shaders/adaptive_mobile.frag
+M	crates/rp-media/src/android/shaders/match.frag
+M	crates/rp-media/src/frame_quality.rs
+A	crates/rp-media/src/latest.rs
+M	crates/rp-media/src/lib.rs
+A	crates/rp-media/src/source_clock.rs
+A	crates/rp-media/src/transfer_ledger.rs
+A	tools/android/backup_key.mjs
+A	tools/android/backup_key.test.mjs
+A	tools/android/restore_backup.ps1
+M	tools/framegen/run.mjs
+M	tools/framegen/synthetic.js
+
+a205d90dc3b95d6a6bb500737890faf919341b25 Add explicitly authorized encrypted existing-key backup with local recipient [skip ci]
+83d94406e695710ba4915b1d7d86a224896c4c52 Add cached Adaptive RGB profile, bounded reader handoff, stable source clock and hybrid retirement
+eaf60300f597952b07567617e3d2aaa76ac80010 Add scalar Adaptive Select and cancellable producer-fence handoff with retained ownership
+593130b03967c7121548057ce63a96796a0eaa4d Fix local backup password dialog automatic-variable collision [skip ci]
+
+Nach dem APK-Codecommit wurde nur das offline benutzte Wiederherstellungsskript korrigiert. Der anschließende Dokumentationscommit enthält Bericht und Anleitungen. Vollständige endgültige Liste: Runde4-Dateien-und-Commits.txt. Der Patch ist ein zusammengefasster git diff relativ zur gesicherten Basis und enthält keine verschlüsselten oder unverschlüsselten privaten Schlüsseldateien.

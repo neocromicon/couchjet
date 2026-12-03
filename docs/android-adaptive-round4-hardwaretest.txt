@@ -1,0 +1,53 @@
+Couchjet Runde 4 – Hardware-Testmatrix für Pixel 7 Pro
+
+Installation
+Diese APK regulär über Runde 3 (VersionCode 218460877) installieren. NICHT vorher deinstallieren und keine App-Daten löschen. Application-ID und permanentes Signierzertifikat bleiben identisch; der neue VersionCode steht im Implementierungsbericht. Vor/nach dem Update gespeicherte Konsole, PS5-Verbindung ohne Neuregistrierung, manuelle Account-ID, Bild-/FrameGen-Einstellungen und Controller-Zuordnungen vergleichen. Neue Einstellungen starten aus; alte Einstellungen werden nicht zurückgesetzt.
+
+Konstante Bedingungen
+1080p, H.265, 30 FPS Eingang, HDR aus, Sharpest, gleiche Bitrate und möglichst reproduzierbare Kamerafahrt. Alle vier Qualitätsfeatures an, Adaptive processing load aus, Debugansichten aus. GPU-Profiling und insbesondere Invasive stage timing für FPS-Vergleiche AUS. Displaymodus/Helligkeit/Ladekabel/Temperatur konstant halten. Nach jeder Einstellungskombination Stream neu starten. Zunächst 30 Sekunden aufwärmen, dann 60 Sekunden messen; Reihenfolge A-B-A bzw. B-C-B wiederholen, damit Temperatur/Spielinhalt nicht als Gewinn fehlinterpretiert werden.
+
+Referenz und Shaderprofile
+A Original: sämtliche Experimente und neue Pipeline-Schalter aus.
+B Performance+: GPU detector reduction an; Fences, Fusion, Reader handoff, Stable source clock aus. Bevorzugte bisherige Qualitätsreferenz.
+C Adaptive RGB: sonst genau B. RGB-Patch-Cache, ein kombinierter Filter-/Refinement-Pass, vollständige Donorsuche.
+D Adaptive Select: sonst genau B. Hierarchische Vorselektion und Rückfall auf vollständige RGB-Suche in schwierigen Regionen.
+E Performance: sonst genau B. Bestehende stärkere synthetische Qualitätsreferenz; nicht mit einem neuen Profil verwechseln.
+
+Reader und Zeitbasis isolieren
+Mit B, C oder D separat testen, nicht gleich alle Änderungen kombinieren:
+F B + ausschließlich Reader handoff an.
+G B + ausschließlich Stable source clock an.
+H B + beide an.
+Danach beste Shader-/Reader-/Clock-Kombination aus den bisherigen Versuchen vergleichen.
+
+Hybrid-Freigabe versus vollständige Asynchronität
+I B + Experimental GPU fences an, Hybrid buffer retirement aus: bisherige vollständige asynchrone Präsentation als Vergleich. Aus Runde 3 ist hierfür eine Verschlechterung bekannt.
+J B + Experimental GPU fences an, Hybrid buffer retirement an: Generation und Slotplanung bleiben synchron; nur die Decoderbuffer-Freigabe verwendet verzögerte Fences.
+Hybrid hat nur bei zusätzlich eingeschalteten GPU fences Wirkung. Der neue Modus ist kein Versprechen, dass Fences auf dem Pixel jetzt schneller sind. Der bisherige vollständige asynchrone Pfad bleibt ausdrücklich eine Vergleichsvariante. Für die bevorzugte Referenz beide ausschalten.
+
+Wichtige Reportwerte
+- Konfigurationsblock: Profil-ID (0–4 unverändert, 5 Adaptive RGB, 6 Adaptive Select), Features, Debug/Profiling/Invasive und alle Pipeline-Schalter.
+- Kurze FPS-Fenster und zugehörige Messdauer: fps_net, fps_generated, fps_presented. Android-fps_presented bleibt EGL-Einreichung, nicht Displaybeweis.
+- Compositor: presented_real/presented_generated, actual_display_gap_ms mit Median/p90/p95/Maximum, actual_minus_requested_ms. Ziel überwiegend 16,67 ms; häufige 33,33 ms zeigen Aussetzer. Bei unavailable externe Aufnahme/Perfetto ergänzen.
+- CodecReader: decoded_balance_ok, decoded, hidden, render_start, rendered_ok, render_failed, route_pending, release_pending_total, acquired, processed, superseded, stopped_unprocessed, import_failed, acquired_retained_or_pending.
+- rendered_not_yet_acquired und age_over_100ms_unknown sind noch KEIN Beweis für Decoderverluste. evicted_unresolved zeigt die Grenze des 256-PTS-Ledgers.
+- Reader-Handoff: superseded zählt explizit ersetzte noch unverarbeitete Mailboxbilder. Mehr erworbene und zugleich mehr explizit ersetzte Bilder bedeuten nicht automatisch schlechtere Ausgabe; nun können zuvor unsichtbare Übergänge gezählt werden.
+- Lifecycle planned/terminal/pending und planned_balance_ok; not_started_gap_out_of_range, cadence, repeat, overload; alle Zwischenbild-Abschlussgründe.
+- Luma-Cache: builds/cache_hits. Detector-Punktsamples und Matcher-Flächenmittel bleiben verschiedene Daten.
+
+Zeitfenster sauber erfassen
+Bericht möglichst kurz nach Start und nochmals am Ende derselben Sitzung exportieren. Stream anschließend geordnet stoppen und Endbericht exportieren. CodecReader gehört zum Reader-/Codec-Kontext; kumulative Senkenzähler und Prozess-AU-Eingang haben andere Lebensdauern. Nur passende Anfangs-/Enddifferenzen vergleichen. Noch offene Übergaben nicht als verlorene Bilder deklarieren.
+
+Qualität prüfen
+Langsame/schnelle Schwenks, Subpixelbewegung, dünne kontrastreiche und kontrastarme Zäune/Gitter, Vegetation, ähnliche Luma mit verschiedenen Farben, repetitive Muster, gegenläufiger Vorder-/Hintergrund, mehrere Ebenen und Disocclusions vergleichen. Adaptive Select gezielt auf flimmernde Kanten und falsche Donorauswahl prüfen. Die erweiterten synthetischen Werte bewahren Performance+-Qualität, garantieren aber keine Fehlerfreiheit auf echten Spielen.
+
+Gezielte invasive Diagnose
+Nur separat und kurz ausführen. Für Adaptive RGB liegen Donorsuche UND Refinement jetzt im Filterpass (Stufe 2); der separate Refinement-Pass (Stufe 5) entfällt. Deshalb die frühere Summe der Stufen 2+5 mit dem neuen kombinierten Pass vergleichen, ohne daraus FPS-Gewinne hochzurechnen. GPU-Timer bleiben erhalten, waren auf dem Pixel aber unbrauchbar. Danach Profiling/Invasive wieder ausschalten.
+
+Stabilität und Eingabelatenz
+Beste Variante mindestens 10–15 Minuten ohne Profiling betreiben, frühe/späte Werte und Temperatur vergleichen. Mehrfach Stop/Start, Hintergrund/Vordergrund und Surface-Neuerstellung testen. Auf Decoder-Stall, schwarzen Bildschirm, Absturz, Speicheranstieg oder wachsende Eingabeverzögerung achten. Keine Queue darf laufend anwachsen: Handoff hält genau ein noch nicht übernommenes Bild, Retirement höchstens zwei gesunde Einträge; maxImages bleibt 6 bzw. 8 im Fence-Modus. Bei Problemen beide neuen Reader-/Clock-Schalter und Fences deaktivieren und B gegenprüfen.
+
+Abnahme
+58–60 echte FPS, bessere p95-Displayabstände, weniger unbegründete Gap-Ablehnungen, geringe Eingabelatenz und stabile thermische Dauerlast sind erst nach diesen Messungen bestätigt. Zusätzlich Audio, Netzwerk und Controller praktisch prüfen. Der automatische Build ersetzt diese Gerätetests nicht.
+
+Zusätzliche Handoff-Diagnose: acquire_handles_received zählt API-Erwerb vor dem Producer-Fence, acquire_handle_pending noch wartende Handles. stopped_before_acquire_ready und acquire_fence_failed sind separate Fälle; acquire_fence_wait zeigt Median/p95/Maximum. Diese Producer-Acquire-Fences sind von der Option Experimental GPU fences für GL-Abschluss/Retirement zu unterscheiden.
