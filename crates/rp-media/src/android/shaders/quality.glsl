@@ -13,6 +13,12 @@ float inFrame(vec2 p) {
 }
 
 vec2 guided(vec2 p, bool forward) {
+#ifdef PERFORMANCE
+    // The RGB/edge-guided medoid already selected a whole donor vector.
+    // Nearest sampling avoids crossing object boundaries and keeps this profile
+    // to one flow fetch per lookup instead of a four-donor luma gather.
+    return forward ? decodeFlow(p).xy : decodeFlow(p).zw;
+#else
     if (options.z < 0.5) {
         return forward ? decodeFlow(p).xy : decodeFlow(p).zw;
     }
@@ -36,4 +42,5 @@ vec2 guided(vec2 p, bool forward) {
         }
     }
     return sum / max(total, 0.00001);
+#endif
 }
