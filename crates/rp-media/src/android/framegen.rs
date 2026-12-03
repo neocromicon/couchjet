@@ -366,7 +366,7 @@ impl Due {
                 Counters::add(&c.presented);
                 Counters::add(&c.generated);
                 report.presented_generated += 1;
-                report.submission(now, at);
+                report.submission(seconds(), at);
             }
         }
         if let Some((frame, at)) = self.real.take_if(|(_, at)| now >= *at - REAL_EARLY) {

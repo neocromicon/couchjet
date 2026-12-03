@@ -1175,6 +1175,29 @@ impl Gl {
         bind(4, GL_TEXTURE_2D, self.levels[after][0].texture);
         bind(5, GL_TEXTURE_2D, q.masks[q.next].texture);
         self.draw(None);
+        if q.config.debug != 0 && q.debug_age.is_multiple_of(120) {
+            // Sample the actual reconstruction decision, including RGB conflicts,
+            // on the detector's reusable target. Never executed in normal play.
+            q.reconstruct.set(c"flip", &[0.0]);
+            q.reconstruct.set(c"debug_view", &[5.0]);
+            self.draw(Some(&self.sampled));
+            let size = self.sampled.size;
+            let mut bytes = vec![0u8; size.0 as usize * size.1 as usize * 4];
+            // SAFETY: bound RGBA8 target, tightly packed destination of its size.
+            unsafe {
+                glReadPixels(0, 0, size.0 as i32, size.1 as i32, GL_RGBA,
+                    GL_UNSIGNED_BYTE, bytes.as_mut_ptr().cast());
+            }
+            let mut affected = 0usize;
+            let mut strength = 0u64;
+            for px in bytes.as_chunks::<4>().0 {
+                affected += usize::from(px[0] > 127);
+                strength += u64::from(px[0]);
+            }
+            let count = (bytes.len()/4).max(1) as f64;
+            log(&format!("framegen debug adaptive_fallback_area={:.3} adaptive_fallback_mean_weight={:.3}",
+                affected as f64/count, strength as f64/(count*255.0)));
+        }
         let q = self.quality.as_mut().expect("enhanced profile");
         q.next = 1 - q.next;
         q.previous_pts = later.pts_us;

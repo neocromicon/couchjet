@@ -54,6 +54,7 @@ void main() {
     vec3 single = mix(ce, cl, winner);
     float confidence = max(re, rl);
     float fallback = 1.0 - smoothstep(0.15, 0.65, confidence * agreement);
+    float fallbackApplied = 0.0;
     vec3 made = pair;
     if (options.w > 0.5) {
         // Occlusions use the trusted one-sided warp; contradictory colors choose
@@ -65,6 +66,7 @@ void main() {
         float donorSeparation = smoothstep(0.15, 0.65, abs(re-rl));
         float supported = confidence * mix(agreement, 1.0, donorSeparation);
         float unsupported = 1.0 - smoothstep(0.15, 0.55, supported);
+        fallbackApplied = max(unsupported, fallback * mix(0.65, 1.0, edge));
         made = mix(made, texture(later, inside(uv)).rgb, unsupported);
     } else {
         // Ablation of adaptive selection: reliability still modulates two-sided warp.
@@ -74,6 +76,6 @@ void main() {
     if (debug_view == 2.0) made = vec3(re, rl, agreement);
     if (debug_view == 3.0) made = vec3(edge);
     if (debug_view == 4.0) made = vec3(texture(masks, e).b, texture(masks, l).b, 0.0);
-    if (debug_view == 5.0) made = vec3(fallback);
+    if (debug_view == 5.0) made = vec3(fallbackApplied);
     color = vec4(made, 1.0);
 }

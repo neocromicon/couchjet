@@ -94,7 +94,7 @@ try {
         const eb=scene(kind,0),lb=scene(kind,1),gt=scene(kind,.5);
         const e=texture(W,H,eb),l=texture(W,H,lb),ep=pyramid(e),lp=pyramid(l),flow=flows(ep,lp);
         const smooth=texture(flow.w,flow.h);draw(shaders.median,smooth,[['flow',flow]]);
-        const out=texture(W,H);const common={cell,crop,bounds,pixel:[1/W,1/H],tuning:[1.5,.12,0,0],options:[1,1,1,1],debug_view:[0]};
+        const out=texture(W,H);const common={cell,crop,bounds,pixel:[1/W,1/H],tuning:[1.5,31/255,0,0],options:[1,1,1,1],debug_view:[0]};
         draw(shaders.original,out,[['earlier',e],['later',l],['flow',smooth],['luma_earlier',ep[0]],['luma_later',lp[0]]],common);
         const original=read(out);
         const filtered=texture(flow.w,flow.h,null,false);
@@ -121,7 +121,7 @@ try {
                 draw(adaptive[p-1],out,inputs,{...common,options});
             }
             // Reprojection: a new failure cannot be hidden by high old confidence.
-            draw(analyze[p-1],history,[...ai.slice(0,3),['history',masks]],{...common,tuning:[1.5,.12,1,0]});
+            draw(analyze[p-1],history,[...ai.slice(0,3),['history',masks]],{...common,tuning:[1.5,31/255,1,0]});
             const current=read(masks),temporal=read(history);
             check(temporal.every((v,i)=>i%4>1||v<=current[i]+1),'history cannot increase confidence '+kind+' '+p);
             // Invalid history must never affect a reset pair (e.g. after a cut).
