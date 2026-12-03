@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from analyze import analyze, compare
 
@@ -69,6 +70,31 @@ class Device:
                     thermal_service=thermal or 'unavailable',note='Thermal HAL values are cached sensor observations, not necessarily fresh die measurements')
 
 
+class ErrorWatch:
+    """Independent ADB fallback for decoder input errors outside the framegen thread.
+
+    Inspect numeric diagnostics only; never persist the unredacted input stream.
+    """
+    def __init__(self,d):
+        pid=d.run('shell','pidof',PACKAGE).strip()
+        if not pid.isdigit():raise RuntimeError('App process unavailable')
+        self.reason=None;self.max_decoder_errors=0
+        self.process=subprocess.Popen([d.adb,'-s',d.serial,'logcat','--pid='+pid,'-v','brief','-T','1'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,encoding='utf-8',errors='replace')
+        self.thread=threading.Thread(target=self.read,daemon=True);self.thread.start()
+    def read(self):
+        for line in self.process.stdout:
+            m=re.search(r'video dec=\d+ .*? errors=(\d+)',line)
+            if m:
+                self.max_decoder_errors=max(self.max_decoder_errors,int(m[1]))
+                if int(m[1])>=3:self.reason='repeated_decoder_errors'
+            if 'FATAL EXCEPTION' in line:self.reason='app_crash'
+    def stop(self):
+        self.process.terminate()
+        try:self.process.wait(timeout=3)
+        except subprocess.TimeoutExpired:self.process.kill();self.process.wait(timeout=3)
+        self.thread.join(timeout=1)
+
+
 def validate(meta,spec,report):
     if not meta.get('stream_ended'):raise RuntimeError('Final stream end not confirmed')
     c=meta['configuration']
@@ -93,14 +119,17 @@ def validate_requested(state,spec):
 def run_one(d,root,spec):
     result=d.rpc('start',spec);run_id=result['run_id'];folder=root/run_id;folder.mkdir()
     write_json(folder/'requested.json',spec)
-    began=time.monotonic();last_heartbeat=0;last_tel=0;previewed=False;host_tel=[];last_phase=None
+    began=time.monotonic();last_heartbeat=0;last_tel=0;previewed=False;host_tel=[];last_phase=None;watch=None
     try:
         validate_requested(result,spec)
+        watch=ErrorWatch(d)
         while time.monotonic()-began < spec['warm_seconds']+spec['seconds']+200:
+            if watch.reason:raise RuntimeError(watch.reason)
             now=time.monotonic()
             if now-last_heartbeat>=4:
                 result=d.rpc('heartbeat');last_heartbeat=now
             else:result=d.rpc('status')
+            if result['run_id']!=run_id:raise RuntimeError('App restarted or run ownership changed')
             phase=result['phase']
             write_json(root/'progress.json',dict(result,folder=str(folder.resolve()),elapsed_seconds=round(now-began,1)))
             if phase!=last_phase:
@@ -138,6 +167,10 @@ def run_one(d,root,spec):
         except Exception as e:
             write_json(folder/'recovery-needed.json',dict(error=type(e).__name__,instruction='Reconnect ADB, reopen app to recover saved configuration, then run restore. Never uninstall or clear data.'))
         raise
+    finally:
+        if watch:
+            watch.stop()
+            write_json(folder/'host-error-watch.json',dict(max_decoder_errors=watch.max_decoder_errors,reason=watch.reason,raw_log_persisted=False))
 
 
 def spec_for(a,name):
@@ -156,7 +189,7 @@ def main():
     for command in ('single','matrix'):
         q=sub.add_parser(command);q.add_argument('--output',type=Path,required=True)
         q.add_argument('--scene-ready',action='store_true',required=True,help='Exclusive PS5 game scene confirmed by user')
-        q.add_argument('--case',choices=CASES,default='ref');q.add_argument('--profile',default='AdaptiveSelect')
+        q.add_argument('--case',choices=CASES,default='ref');q.add_argument('--profile',default='AdaptiveSelect');q.add_argument('--label')
         q.add_argument('--warm',type=int,default=30);q.add_argument('--seconds',type=int,default=60)
         q.add_argument('--stick-x',type=float,default=.5);q.add_argument('--repeats',type=int,default=3 if command=='matrix' else 1)
         q.add_argument('--cooldown',type=int,default=16)
@@ -176,7 +209,7 @@ def main():
     if a.command=='install':
         def installed():
             text=d.run('shell','dumpsys','package',PACKAGE)
-            return dict(version_code=int(re.search(r'versionCode=(\d+)',text)[1]),uid=int(re.search(r'userId=(\d+)',text)[1]))
+            return dict(version_code=int(re.search(r'versionCode=(\d+)',text)[1]),uid=int(re.search(r'(?:userId|appId)=(\d+)',text)[1]))
         before=installed()
         apk=Path(a.apk)
         if hashlib.sha256(apk.read_bytes()).hexdigest().lower()!=a.sha256.lower():raise RuntimeError('APK SHA-256 mismatch')
@@ -193,11 +226,14 @@ def main():
     state=d.rpc('arm',dict(scene_ready=True))
     write_json(root/'session.json',dict(started_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),device_hash=hashlib.sha256(d.serial.encode()).hexdigest()[:12],build=state,argv=sys.argv[1:]))
     try:
+        # Also respect the PS5 busy interval across separate CLI invocations.
+        write_json(root/'progress.json',dict(phase='initial_cooldown',seconds=a.cooldown))
+        time.sleep(a.cooldown)
         orders=[['ref','t4','t5','t6','t7'],['t5','t7','ref','t4','t6'],['t7','t6','t4','t5','ref']]
         for rep in range(a.repeats):
             order=orders[rep%len(orders)] if a.command=='matrix' else [a.case]
             for i,case in enumerate(order):
-                a.case=case;spec=spec_for(a,f'{case}_r{rep+1}')
+                a.case=case;spec=spec_for(a,f'{a.label or case}_r{rep+1}')
                 run_one(d,root,spec);compare(root)
                 if rep<a.repeats-1 or i<len(order)-1:
                     write_json(root/'progress.json',dict(phase='cooldown',seconds=a.cooldown))
