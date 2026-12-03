@@ -90,7 +90,7 @@ object BenchmarkRuntime {
                 check(console.isPaired) { "Selected console is not already registered" }
                 apply(c,s)
                 val r=Run(c,s);current=r
-                NativeWindow.benchmarkStart(s.warmSeconds+s.seconds+30)
+                NativeWindow.benchmarkStart(s.captureSeconds)
                 startLog(r)
                 c.startActivity(Intent(c,StreamActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     .putExtra("benchmark_run_id",r.id).putExtra(StreamActivity.EXTRA_ID,console.id).putExtra(StreamActivity.EXTRA_ADDRESS,console.address)

@@ -12,6 +12,9 @@ data class BenchmarkSpec(
     val seconds: Int = 60,
     val stickX: Float = 0.5f,
 ) {
+    // Include the bounded connection/scene gate, not only the camera interval.
+    // At the long-run cap, 70 samples/s also cover the <=120 s pre-motion gate at <=60 fps.
+    val captureSeconds: Int get() = (warmSeconds + seconds + 180).coerceAtMost(960)
     init {
         require(name.matches(Regex("[A-Za-z0-9_-]{1,48}")))
         require(warmSeconds in 0..60 && seconds in 1..900)

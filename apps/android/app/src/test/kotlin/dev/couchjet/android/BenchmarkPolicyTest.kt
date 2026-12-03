@@ -2,6 +2,12 @@ package dev.couchjet.android
 import org.junit.Assert.*
 import org.junit.Test
 class BenchmarkPolicyTest {
+ @Test fun `capture includes the scene gate within a finite allocation`() {
+  assertEquals(270,BenchmarkSpec("regular").captureSeconds)
+  assertEquals(960,BenchmarkSpec("long",warmSeconds=60,seconds=900).captureSeconds)
+  assertTrue(BenchmarkSpec("regular").captureSeconds*70 >= (120+30+60)*60)
+  assertTrue(BenchmarkSpec("long",warmSeconds=60,seconds=900).captureSeconds*70 >= (120+60+900)*60)
+ }
  @Test fun `only explicit build and shell can operate benchmark`() {
   assertTrue(BenchmarkAccess.allowed(true,2000))
   for(uid in listOf(0,1000,10001,12345)) assertFalse(BenchmarkAccess.allowed(true,uid))
