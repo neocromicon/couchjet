@@ -1227,9 +1227,11 @@ impl Gl {
             .iter()
             .position(|serial| *serial == frame.serial)
         {
+            crate::benchmark::event(0, frame.pts_us, "luma_cache_hit", 1);
             self.luma_hits += 1;
             return set;
         }
+        crate::benchmark::event(0, frame.pts_us, "luma_cache_build", 1);
         self.luma_builds += 1;
         if self.luma_builds.is_multiple_of(30) {
             crate::frame_quality::pin(
@@ -1337,6 +1339,7 @@ impl Gl {
         }
         if error != 0 {
             if self.quality.take().is_some() {
+                crate::benchmark::event(0, 0, "quality_fallback", 1);
                 // Discard this generated frame, then try the unchanged reference
                 // on the next pair. A second failure disables generation as before.
                 unsafe {
@@ -1345,6 +1348,7 @@ impl Gl {
                 }
                 self.complain("quality pass failed, returning to Original", error.into());
             } else {
+                crate::benchmark::event(0, 0, "generation_failed", 1);
                 self.broken = true;
                 self.complain("making a frame failed, no more are made", error.into());
             }
@@ -1581,6 +1585,16 @@ impl Gl {
             0.0
         }
     }
+    pub(super) fn finish_benchmark_timestamps(&mut self) {
+        if !crate::benchmark::enabled() {
+            return;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while !self.frame_ids.is_empty() && std::time::Instant::now() < until {
+            self.poll_compositor();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
     fn poll_compositor(&mut self) {
         if !self.timestamp_supported {
             crate::frame_quality::pin(
@@ -1611,6 +1625,14 @@ impl Gl {
                 )
             };
             if ok == 0 || at[0] != -2 {
+                crate::benchmark::presentation(
+                    id,
+                    source_id,
+                    generated,
+                    (target * 1e9) as i64,
+                    at[0],
+                    ok != 0,
+                );
                 if self.display_trace.len() == 32 {
                     self.display_trace.pop_front();
                 }

@@ -20,5 +20,6 @@ class CouchjetApp : Application() {
         }
         // Crashes are kept on this device for Settings › Help › Copy report; never sent.
         LastCrash.start(this)
+        BenchmarkRuntime.recover(this)
     }
 }

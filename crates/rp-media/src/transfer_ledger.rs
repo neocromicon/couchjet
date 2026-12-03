@@ -55,6 +55,7 @@ impl TransferLedger {
             return;
         }
         e.flags |= stage.bit();
+        crate::benchmark::event(1, pts, stage.name(), 1);
         *self.counts.entry(stage.name()).or_default() += 1;
         match stage {
             Stage::Decoded => e.decoded = now,
@@ -88,9 +89,11 @@ impl TransferLedger {
         }
     }
     pub fn count(&mut self, name: &'static str) {
+        crate::benchmark::event(1, 0, name, 1);
         *self.counts.entry(name).or_default() += 1;
     }
     pub fn acquire_wait(&mut self, us: u64) {
+        crate::benchmark::event(2, 0, "acquire_wait_us", us);
         if self.acquire_waits.len() == 256 {
             self.acquire_waits.remove(0);
         }

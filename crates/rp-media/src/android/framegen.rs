@@ -419,6 +419,7 @@ pub(super) fn drain(codec: &MediaCodec, stop: &AtomicBool, shared: &Shared, soft
             Err(_) => {
                 // As in `super::drain`: counted once, then wait instead of spinning.
                 if !dead {
+                    crate::benchmark::event(1, 0, "decode_error", 1);
                     Counters::add(&c.decode_errors);
                     shared.need_idr.store(true, Relaxed);
                     dead = true;
@@ -861,6 +862,7 @@ fn run(
         shared.gen_uncounted.fetch_add(1, Relaxed);
     }
     report.life.finish();
+    gl.finish_benchmark_timestamps();
     crate::frame_quality::pin(
         "codec_reader_final",
         shared

@@ -167,12 +167,14 @@ class StreamActivity : ComponentActivity() {
 
     // Every input event reaches the window through these, whatever handles it after.
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (BenchmarkRuntime.owns(this)) { BenchmarkRuntime.interrupted(this); return true }
         lastInput = SystemClock.elapsedRealtime()
         if (touchpadClick(ev)) return true
         return super.dispatchTouchEvent(ev)
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (BenchmarkRuntime.owns(this)) { BenchmarkRuntime.interrupted(this); return true }
         // The readout is up and the console already let go: the system turns an unhandled hat
         // (the DualSense D-pad) into D-pad keys that move the readout's focus. Nothing reaches the pad.
         if (statsOpen) return super.dispatchGenericMotionEvent(ev)
@@ -190,6 +192,7 @@ class StreamActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (BenchmarkRuntime.owns(this)) { BenchmarkRuntime.interrupted(this); return true }
         lastInput = SystemClock.elapsedRealtime()
         // The readout is up: navigation keys go to its focus (A or Select closes it, B is Back);
         // every other pad key is swallowed, so PS can't fall back to Home and nothing reaches the console.
@@ -266,6 +269,7 @@ class StreamActivity : ComponentActivity() {
         // Over the internet there is no waking from here: PSN asks the console itself.
         resting = internetId == null && intent.getBooleanExtra(EXTRA_RESTING, false)
         phase = if (preview) Phase.Streaming else Phase.Connecting(waking = resting, resting = resting)
+        BenchmarkRuntime.attach(this)
         val keysDir = File(filesDir, "keys").absolutePath
         retry = { holder?.let { startStream(it, address, hostId, name, keysDir) } }
 
@@ -323,7 +327,7 @@ class StreamActivity : ComponentActivity() {
         lifecycleScope.launch {
             while (isActive) {
                 delay(50)
-                if (pad.active) {
+                if (pad.active || BenchmarkRuntime.owns(this@StreamActivity)) {
                     lastInput = SystemClock.elapsedRealtime()
                     send()
                 }
@@ -388,8 +392,10 @@ class StreamActivity : ComponentActivity() {
         }
     }
 
+    internal fun benchmarkNeutral() { stream?.setController(PadState{}.toController()) }
+    internal fun benchmarkFinish() { stopStream(); finish() }
     private fun send() {
-        stream?.setController(pad.toController())
+        stream?.setController(BenchmarkRuntime.controller(this) ?: pad.toController())
     }
 
     private fun startStream(holder: SurfaceHolder, address: String, hostId: String?, name: String, keysDir: String) {
@@ -458,6 +464,7 @@ class StreamActivity : ComponentActivity() {
         val events = object : EngineEvents {
             // On an engine thread: hand over to the main thread at once.
             override fun onEvent(event: EngineEvent) {
+                BenchmarkRuntime.engineEvent(this@StreamActivity,event)
                 Diagnostics.log.event(report, event)
                 // The end-of-session report arrives after stopStream has moved on: log it here.
                 if (event is EngineEvent.Diagnostics) {
@@ -516,6 +523,7 @@ class StreamActivity : ComponentActivity() {
 
     /** Stops and frees the stream, if there is one. Safe to call twice. */
     private fun stopStream() {
+        if (stream != null) BenchmarkRuntime.stopping(this)
         generation++
         statsOpen = false
         val s = stream ?: return

@@ -50,6 +50,11 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|touchscreen|layoutDirection|mcc|mnc"
             android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
 
+        <provider android:name=".BenchmarkProvider"
+            android:authorities="${applicationId}.benchmark"
+            android:exported="true" android:enabled="@bool/benchmark_available"
+            android:permission="android.permission.DUMP" android:grantUriPermissions="false" />
+
         <!-- An install session's result; only the system's PendingIntent reaches it. -->
         <receiver android:name=".UpdateReceiver" android:exported="false" />
     </application>

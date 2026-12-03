@@ -3,12 +3,17 @@ name: Build Couchjet Android
 on:
   workflow_dispatch:
     inputs:
+      benchmark:
+        description: "Explicit shell-only hardware benchmark build"
+        type: boolean
+        required: false
+        default: false
       backup_recipient:
         description: "Optional public RSA recipient (base64 PEM); existing-key encrypted backup only"
         required: false
         default: ""
   push:
-    branches: [feat/android-adaptive-frame-generation, perf/android-framegen-mobile, perf/android-pipeline-round3, perf/android-adaptive-round4]
+    branches: [feat/android-adaptive-frame-generation, perf/android-framegen-mobile, perf/android-pipeline-round3, perf/android-adaptive-round4, perf/android-benchmark-round4]
   pull_request:
     paths:
       - 'apps/android/**'
@@ -83,16 +88,30 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/android/version_code.py
 
+      - name: Verify ordinary release disables benchmark entry point
+        working-directory: apps/android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon generateReleaseResValues generateReleaseBuildConfig processReleaseMainManifest -Pcouchjet.benchmarkEnabled=false
+          cd ../..
+          python3 tools/android/benchmark/verify_manifest.py --enabled false
+
       - name: Build signed Android APK
         if: github.event_name != 'pull_request'
         working-directory: apps/android
         env:
+          BENCHMARK_BUILD: ${{ inputs.benchmark || false }}
           COUCHJET_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           COUCHJET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           COUCHJET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon testDebugUnitTest assembleRelease -Pcouchjet.posthogKey= -Pcouchjet.versionCode="$ANDROID_VERSION_CODE"
+          ./gradlew --no-daemon testDebugUnitTest assembleRelease -Pcouchjet.posthogKey= -Pcouchjet.versionCode="$ANDROID_VERSION_CODE" -Pcouchjet.benchmarkEnabled="$BENCHMARK_BUILD" -Pcouchjet.sourceCommit="$GITHUB_SHA"
+
+      - name: Verify benchmark manifest setting
+        env:
+          BENCHMARK_BUILD: ${{ inputs.benchmark || false }}
+        run: python3 tools/android/benchmark/verify_manifest.py --enabled "$BENCHMARK_BUILD"
 
       - name: Verify APK certificate, application ID and version
         if: github.event_name != 'pull_request'

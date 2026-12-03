@@ -13,6 +13,11 @@ android {
 
     defaultConfig {
         applicationId = "dev.couchjet.android"
+        val benchmark = providers.gradleProperty("couchjet.benchmarkEnabled").orNull == "true"
+        buildConfigField("boolean", "BENCHMARK_AVAILABLE", benchmark.toString())
+        resValue("bool", "benchmark_available", benchmark.toString())
+        val sourceCommit = providers.gradleProperty("couchjet.sourceCommit").orElse("unknown").get().filter { it.isLetterOrDigit() }
+        buildConfigField("String", "SOURCE_COMMIT", "\"$sourceCommit\"")
         minSdk = 30
         targetSdk = 35
         // The release workflow passes the tag's version; a build of your own stays 0.1 (code 1).

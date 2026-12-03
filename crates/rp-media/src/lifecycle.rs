@@ -19,10 +19,12 @@ impl Default for Life {
 }
 impl Life {
     pub fn add(&mut self, key: &'static str, n: u64) {
+        crate::benchmark::event(0, 0, key, n);
         *self.counts.entry(key).or_default() += n;
     }
     pub fn event(&mut self, id: u64, event: &'static str) {
-        self.add(event, 1);
+        *self.counts.entry(event).or_default() += 1;
+        crate::benchmark::event(0, id, event, 1);
         if self.trace.len() == 96 {
             self.trace.pop_front();
         }

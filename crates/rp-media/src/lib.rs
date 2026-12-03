@@ -28,6 +28,7 @@ pub mod dedup;
 pub mod frame_quality;
 pub mod latency;
 pub mod lifecycle;
+pub mod benchmark;
 pub mod source_clock;
 pub mod transfer_ledger;
 pub mod latest;

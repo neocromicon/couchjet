@@ -16,6 +16,11 @@ object NativeWindow {
     external fun frameGenerationPipeline(fences: Boolean, reduce: Boolean, invasive: Boolean, fuse: Boolean)
     external fun frameGenerationAutoLoad(on: Boolean)
     external fun frameGenerationProfiling(on: Boolean)
+    external fun benchmarkStart(seconds: Int)
+    external fun benchmarkStop()
+    external fun benchmarkRelease()
+    external fun benchmarkFailed(): Boolean
+    external fun benchmarkData(): String
     external fun frameGenerationReport(): String
     /** Releases a window that never reached EngineStream.start. */
     external fun release(window: Long)
