@@ -20,6 +20,7 @@ use ndk::native_window::NativeWindow;
 
 use super::framegen::log;
 use crate::dedup::{self, Detector, Seen};
+use crate::frame_quality::{self, Config};
 use crate::motion::{self, LEVELS};
 
 type EGLint = i32;
@@ -87,20 +88,46 @@ unsafe extern "C" {
         size: EGLint,
         count: *mut EGLint,
     ) -> EGLBoolean;
-    fn eglGetConfigAttrib(display: Handle, config: Handle, attribute: EGLint, value: *mut EGLint) -> EGLBoolean;
-    fn eglCreateWindowSurface(display: Handle, config: Handle, window: *mut c_void, attributes: *const EGLint) -> Handle;
-    fn eglCreateContext(display: Handle, config: Handle, share: Handle, attributes: *const EGLint) -> Handle;
+    fn eglGetConfigAttrib(
+        display: Handle,
+        config: Handle,
+        attribute: EGLint,
+        value: *mut EGLint,
+    ) -> EGLBoolean;
+    fn eglCreateWindowSurface(
+        display: Handle,
+        config: Handle,
+        window: *mut c_void,
+        attributes: *const EGLint,
+    ) -> Handle;
+    fn eglCreateContext(
+        display: Handle,
+        config: Handle,
+        share: Handle,
+        attributes: *const EGLint,
+    ) -> Handle;
     fn eglMakeCurrent(display: Handle, draw: Handle, read: Handle, context: Handle) -> EGLBoolean;
     fn eglSwapBuffers(display: Handle, surface: Handle) -> EGLBoolean;
     fn eglSwapInterval(display: Handle, interval: EGLint) -> EGLBoolean;
-    fn eglSurfaceAttrib(display: Handle, surface: Handle, attribute: EGLint, value: EGLint) -> EGLBoolean;
+    fn eglSurfaceAttrib(
+        display: Handle,
+        surface: Handle,
+        attribute: EGLint,
+        value: EGLint,
+    ) -> EGLBoolean;
     fn eglDestroySurface(display: Handle, surface: Handle) -> EGLBoolean;
     fn eglDestroyContext(display: Handle, context: Handle) -> EGLBoolean;
     fn eglReleaseThread() -> EGLBoolean;
     fn eglGetError() -> EGLint;
     fn eglGetProcAddress(name: *const c_char) -> *mut c_void;
     /// `EGL_KHR_image_base`.
-    fn eglCreateImageKHR(display: Handle, context: Handle, target: u32, buffer: Handle, attributes: *const EGLint) -> Handle;
+    fn eglCreateImageKHR(
+        display: Handle,
+        context: Handle,
+        target: u32,
+        buffer: Handle,
+        attributes: *const EGLint,
+    ) -> Handle;
     fn eglDestroyImageKHR(display: Handle, image: Handle) -> EGLBoolean;
     /// `EGL_ANDROID_get_native_client_buffer`: takes an `AHardwareBuffer*`.
     fn eglGetNativeClientBufferANDROID(buffer: *const c_void) -> Handle;
@@ -126,9 +153,23 @@ unsafe extern "C" {
     fn glTexStorage2D(target: u32, levels: i32, format: u32, width: i32, height: i32);
     fn glGenFramebuffers(count: i32, framebuffers: *mut u32);
     fn glBindFramebuffer(target: u32, framebuffer: u32);
-    fn glFramebufferTexture2D(target: u32, attachment: u32, texture_target: u32, texture: u32, level: i32);
+    fn glFramebufferTexture2D(
+        target: u32,
+        attachment: u32,
+        texture_target: u32,
+        texture: u32,
+        level: i32,
+    );
     fn glCheckFramebufferStatus(target: u32) -> u32;
-    fn glReadPixels(x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, pixels: *mut c_void);
+    fn glReadPixels(
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        kind: u32,
+        pixels: *mut c_void,
+    );
     fn glCreateShader(kind: u32) -> u32;
     fn glShaderSource(shader: u32, count: i32, strings: *const *const c_char, lengths: *const i32);
     fn glCompileShader(shader: u32);
@@ -154,8 +195,10 @@ unsafe extern "C" {
 #[derive(Clone, Copy)]
 struct FrameTimes {
     next_frame_id: unsafe extern "C" fn(Handle, Handle, *mut u64) -> EGLBoolean,
-    frame_timestamps: unsafe extern "C" fn(Handle, Handle, u64, EGLint, *const EGLint, *mut i64) -> EGLBoolean,
-    compositor_timing: unsafe extern "C" fn(Handle, Handle, EGLint, *const EGLint, *mut i64) -> EGLBoolean,
+    frame_timestamps:
+        unsafe extern "C" fn(Handle, Handle, u64, EGLint, *const EGLint, *mut i64) -> EGLBoolean,
+    compositor_timing:
+        unsafe extern "C" fn(Handle, Handle, EGLint, *const EGLint, *mut i64) -> EGLBoolean,
 }
 
 /// Swapped frames whose time on screen may still be asked for.
@@ -181,6 +224,83 @@ const HALF: &str = include_str!("shaders/half.frag");
 const MATCH: &str = include_str!("shaders/match.frag");
 const MEDIAN: &str = include_str!("shaders/median.frag");
 const WARP: &str = include_str!("shaders/warp.frag");
+const QUALITY_COMMON: &str = include_str!("shaders/quality.glsl");
+const ANALYZE: &str = include_str!("shaders/analyze.frag");
+const ADAPTIVE: &str = include_str!("shaders/adaptive.frag");
+
+/// A single shared analysis pass, with double-buffered source-space reliability.
+/// Allocated only for enhanced profiles. A compile/allocation failure leaves Original.
+struct Quality {
+    config: Config,
+    analyze: Program,
+    filter: Program,
+    reconstruct: Program,
+    masks: [Target; 2],
+    next: usize,
+    previous_pts: u64,
+    valid: bool,
+    debug_age: u32,
+}
+
+impl Quality {
+    fn new(config: Config, sizes: motion::Sizes) -> Result<Self, String> {
+        let marker = "// quality.glsl is inserted here by the host.";
+        let analysis = ANALYZE.replace(marker, QUALITY_COMMON);
+        let reconstruction = ADAPTIVE.replace(marker, QUALITY_COMMON);
+        let defines = match config.profile {
+            1 => "#define PERFORMANCE\n",
+            3 => "#define QUALITY\n",
+            _ => "",
+        };
+        let size = config.analysis_size(sizes.luma[0], sizes.flow[0]);
+        Ok(Self {
+            config,
+            analyze: Program::new(
+                "analyze.frag",
+                defines,
+                &analysis,
+                &[c"flow", c"luma_earlier", c"luma_later", c"history"],
+            )?,
+            filter: Program::new(
+                "filter.frag",
+                defines,
+                include_str!("shaders/filter.frag"),
+                &[
+                    c"flow",
+                    c"luma_earlier",
+                    c"luma_later",
+                    c"earlier",
+                    c"later",
+                ],
+            )?,
+            reconstruct: Program::new(
+                "adaptive.frag",
+                defines,
+                &reconstruction,
+                &[
+                    c"earlier",
+                    c"later",
+                    c"flow",
+                    c"luma_earlier",
+                    c"luma_later",
+                    c"masks",
+                ],
+            )?,
+            masks: [
+                Target::new(size, GL_RGBA8, GL_LINEAR)?,
+                Target::new(size, GL_RGBA8, GL_LINEAR)?,
+            ],
+            next: 0,
+            previous_pts: 0,
+            valid: false,
+            debug_age: 0,
+        })
+    }
+
+    fn options(&self) -> [f32; 4] {
+        [1, 2, 4, 8].map(|bit| if self.config.enabled(bit) { 1.0 } else { 0.0 })
+    }
+}
 
 /// The display connection, the context and the window surface. Dropping it lets go of the
 /// window, so that a decoder or another context can take it.
@@ -196,7 +316,12 @@ impl Drop for Egl {
         // SAFETY: handles this object made on this display, each destroyed once. The display
         // itself is the process's, shared with the app's own drawing, and stays initialised.
         unsafe {
-            eglMakeCurrent(self.display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            eglMakeCurrent(
+                self.display,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
             if !self.surface.is_null() {
                 eglDestroySurface(self.display, self.surface);
             }
@@ -230,13 +355,26 @@ impl Target {
             parameters(GL_TEXTURE_2D, filter);
             glGenFramebuffers(1, &mut framebuffer);
             glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+            glFramebufferTexture2D(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                texture,
+                0,
+            );
             glCheckFramebufferStatus(GL_FRAMEBUFFER)
         };
         if status != GL_FRAMEBUFFER_COMPLETE {
-            return Err(format!("a {}x{} target is incomplete ({status:#x})", size.0, size.1));
+            return Err(format!(
+                "a {}x{} target is incomplete ({status:#x})",
+                size.0, size.1
+            ));
         }
-        Ok(Self { texture, framebuffer, size })
+        Ok(Self {
+            texture,
+            framebuffer,
+            size,
+        })
     }
 }
 
@@ -263,7 +401,8 @@ impl Program {
     /// `defines`: extra lines for this build of `fragment`.
     fn new(name: &str, defines: &str, fragment: &str, samplers: &[&CStr]) -> Result<Self, String> {
         let header = motion::glsl_defines();
-        let vertex = compile(GL_VERTEX_SHADER, &format!("{header}{VERTEX}")).map_err(|log| format!("quad.vert: {log}"))?;
+        let vertex = compile(GL_VERTEX_SHADER, &format!("{header}{VERTEX}"))
+            .map_err(|log| format!("quad.vert: {log}"))?;
         let fragment = compile(GL_FRAGMENT_SHADER, &format!("{header}{defines}{fragment}"))
             .map_err(|log| format!("{name}: {log}"))?;
         // SAFETY: the context is current; the shaders are the two just compiled. Deleting them
@@ -280,7 +419,10 @@ impl Program {
             if linked == 0 {
                 let mut log = [0 as c_char; 1024];
                 glGetProgramInfoLog(program, log.len() as i32, ptr::null_mut(), log.as_mut_ptr());
-                return Err(format!("{name}: {}", CStr::from_ptr(log.as_ptr()).to_string_lossy()));
+                return Err(format!(
+                    "{name}: {}",
+                    CStr::from_ptr(log.as_ptr()).to_string_lossy()
+                ));
             }
             glUseProgram(program);
             for (unit, sampler) in samplers.iter().enumerate() {
@@ -392,6 +534,7 @@ pub(super) struct Gl {
     /// Vectors of each level, finest first, and the finest ones smoothed.
     flow: [Target; LEVELS],
     smooth: Target,
+    quality: Option<Quality>,
     readback: Vec<u8>,
     serial: u64,
     /// A pass failed: no more generated frames from this context.
@@ -418,32 +561,54 @@ impl Gl {
         // SAFETY: plain EGL calls with valid arguments; the default display.
         let display = unsafe { eglGetDisplay(ptr::null_mut()) };
         // SAFETY: as above; the version is not wanted.
-        if display.is_null() || unsafe { eglInitialize(display, ptr::null_mut(), ptr::null_mut()) } == 0 {
+        if display.is_null()
+            || unsafe { eglInitialize(display, ptr::null_mut(), ptr::null_mut()) } == 0
+        {
             return Err("no EGL display".into());
         }
         // SAFETY: a static string owned by EGL, or null.
         let extensions = unsafe {
             let names = eglQueryString(display, EGL_EXTENSIONS);
-            if names.is_null() { String::new() } else { CStr::from_ptr(names).to_string_lossy().into_owned() }
+            if names.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(names).to_string_lossy().into_owned()
+            }
         };
         let has = |name: &str| extensions.split_ascii_whitespace().any(|e| e == name);
-        for needed in ["EGL_KHR_image_base", "EGL_ANDROID_image_native_buffer", "EGL_ANDROID_get_native_client_buffer"] {
+        for needed in [
+            "EGL_KHR_image_base",
+            "EGL_ANDROID_image_native_buffer",
+            "EGL_ANDROID_get_native_client_buffer",
+        ] {
             if !has(needed) {
                 return Err(format!("no {needed}"));
             }
         }
         let wanted = [
-            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-            EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-            EGL_RED_SIZE, 8,
-            EGL_GREEN_SIZE, 8,
-            EGL_BLUE_SIZE, 8,
+            EGL_RENDERABLE_TYPE,
+            EGL_OPENGL_ES3_BIT,
+            EGL_SURFACE_TYPE,
+            EGL_WINDOW_BIT,
+            EGL_RED_SIZE,
+            8,
+            EGL_GREEN_SIZE,
+            8,
+            EGL_BLUE_SIZE,
+            8,
             EGL_NONE,
         ];
         let (mut configs, mut count, mut visual) = ([ptr::null_mut(); 32], 0, 0);
         // SAFETY: a NONE-terminated list, and room for as many configs as are asked for.
-        let chosen =
-            unsafe { eglChooseConfig(display, wanted.as_ptr(), configs.as_mut_ptr(), configs.len() as EGLint, &mut count) };
+        let chosen = unsafe {
+            eglChooseConfig(
+                display,
+                wanted.as_ptr(),
+                configs.as_mut_ptr(),
+                configs.len() as EGLint,
+                &mut count,
+            )
+        };
         if chosen == 0 || count < 1 {
             return Err("no EGL config for OpenGL ES 3 on a window".into());
         }
@@ -466,12 +631,22 @@ impl Gl {
         window
             .set_buffers_geometry(size.0 as i32, size.1 as i32, Some(visual.into()))
             .map_err(|e| format!("ANativeWindow_setBuffersGeometry: {e}"))?;
-        let mut egl = Egl { display, surface: ptr::null_mut(), context: ptr::null_mut(), window };
+        let mut egl = Egl {
+            display,
+            surface: ptr::null_mut(),
+            context: ptr::null_mut(),
+            window,
+        };
         let version = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
         // SAFETY: a live window, whose reference `egl` holds for longer than the surface; a
         // NONE-terminated list. Failing calls leave null handles, which `Egl::drop` skips.
         unsafe {
-            egl.surface = eglCreateWindowSurface(display, config, egl.window.ptr().as_ptr().cast(), ptr::null());
+            egl.surface = eglCreateWindowSurface(
+                display,
+                config,
+                egl.window.ptr().as_ptr().cast(),
+                ptr::null(),
+            );
             if egl.surface.is_null() {
                 return Err(format!("eglCreateWindowSurface: {:#x}", eglGetError()));
             }
@@ -496,19 +671,65 @@ impl Gl {
             glGenVertexArrays(1, &mut vertices);
             glBindVertexArray(vertices);
         }
-        let frame_times = has("EGL_ANDROID_get_frame_timestamps").then(|| frame_times(&egl)).flatten();
+        let frame_times = has("EGL_ANDROID_get_frame_timestamps")
+            .then(|| frame_times(&egl))
+            .flatten();
 
         let sizes = motion::sizes(size.0, size.1);
         let (across, down) = dedup::sampled_size((size.0 as usize, size.1 as usize));
-        let sampled = Target::new((across.div_ceil(4) as u32, down as u32), GL_RGBA8, GL_NEAREST)?;
+        let sampled = Target::new(
+            (across.div_ceil(4) as u32, down as u32),
+            GL_RGBA8,
+            GL_NEAREST,
+        )?;
         let level = |n: usize| Target::new(sizes.luma[n], GL_R8, GL_LINEAR);
-        let levels = [[level(0)?, level(1)?, level(2)?], [level(0)?, level(1)?, level(2)?]];
+        let levels = [
+            [level(0)?, level(1)?, level(2)?],
+            [level(0)?, level(1)?, level(2)?],
+        ];
         let vectors = |n: usize| Target::new(sizes.flow[n], GL_RGBA8, GL_NEAREST);
         let flow = [vectors(0)?, vectors(1)?, vectors(2)?];
         // Read between blocks by the full-size pass.
         let smooth = Target::new(sizes.flow[0], GL_RGBA8, GL_LINEAR)?;
         let pair = [c"earlier", c"later", c"coarse"];
         let coarse = format!("#define RADIUS {}\n", motion::COARSE_RADIUS);
+        let config = frame_quality::current();
+        let quality = if config.profile == 0 {
+            None
+        } else {
+            match Quality::new(config, sizes) {
+                Ok(quality) => {
+                    log(&format!(
+                        "framegen profile={} features={} analysis={:?} debug={}",
+                        config.profile, config.features, quality.masks[0].size, config.debug
+                    ));
+                    Some(quality)
+                }
+                Err(why) => {
+                    log(&format!(
+                        "framegen quality unavailable, using Original: {why}"
+                    ));
+                    // Clear errors from the rejected optional allocation before checking
+                    // the original pipeline. Original itself still has to work.
+                    unsafe {
+                        for _ in 0..16 {
+                            if glGetError() == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    None
+                }
+            }
+        };
+        if quality.is_some() {
+            // Enhanced reconstruction performs its own guided interpolation.
+            // Failed optional setup must retain Original's linear sampling.
+            unsafe {
+                glBindTexture(GL_TEXTURE_2D, smooth.texture);
+                parameters(GL_TEXTURE_2D, GL_NEAREST);
+            }
+        }
         let this = Self {
             size,
             sizes,
@@ -517,17 +738,39 @@ impl Gl {
             luma: Program::new("luma.frag", "", LUMA, &[c"frame"])?,
             half: Program::new("half.frag", "", HALF, &[c"finer"])?,
             matches: [
-                Program::new("match.frag (finest)", "#define CROSS\n#define REFINE\n", MATCH, &pair)?,
-                Program::new("match.frag (middle)", "#define RADIUS 1\n#define REFINE\n", MATCH, &pair)?,
+                Program::new(
+                    "match.frag (finest)",
+                    "#define CROSS\n#define REFINE\n",
+                    MATCH,
+                    &pair,
+                )?,
+                Program::new(
+                    "match.frag (middle)",
+                    "#define RADIUS 1\n#define REFINE\n",
+                    MATCH,
+                    &pair,
+                )?,
                 Program::new("match.frag (coarsest)", &coarse, MATCH, &pair)?,
             ],
             median: Program::new("median.frag", "", MEDIAN, &[c"flow"])?,
-            warp: Program::new("warp.frag", "", WARP, &[c"earlier", c"later", c"flow", c"luma_earlier", c"luma_later"])?,
+            warp: Program::new(
+                "warp.frag",
+                "",
+                WARP,
+                &[
+                    c"earlier",
+                    c"later",
+                    c"flow",
+                    c"luma_earlier",
+                    c"luma_later",
+                ],
+            )?,
             sampled,
             levels,
             level_of: [0; 2],
             flow,
             smooth,
+            quality,
             readback: Vec::new(),
             serial: 0,
             broken: false,
@@ -577,7 +820,14 @@ impl Gl {
         let (left, top, right, bottom) = image
             .crop_rect()
             .ok()
-            .map(|r| (r.left.max(0) as u32, r.top.max(0) as u32, r.right.max(0) as u32, r.bottom.max(0) as u32))
+            .map(|r| {
+                (
+                    r.left.max(0) as u32,
+                    r.top.max(0) as u32,
+                    r.right.max(0) as u32,
+                    r.bottom.max(0) as u32,
+                )
+            })
             .filter(|&(l, t, r, b)| l < r && t < b && r <= wide && b <= high)
             .unwrap_or((0, 0, wide, high));
         let (right, bottom) = (right.min(left + self.size.0), bottom.min(top + self.size.1));
@@ -602,7 +852,10 @@ impl Gl {
             if egl_image.is_null() {
                 let error = eglGetError();
                 self.refusals += 1;
-                self.complain("the driver would not take a decoded frame as an image", error.into());
+                self.complain(
+                    "the driver would not take a decoded frame as an image",
+                    error.into(),
+                );
                 return None;
             }
             glGenTextures(1, &mut texture);
@@ -621,7 +874,10 @@ impl Gl {
                 glDeleteTextures(1, &texture);
                 eglDestroyImageKHR(self.egl.display, egl_image);
                 self.refusals += 1;
-                self.complain("the driver would not take a decoded frame as a texture", error.into());
+                self.complain(
+                    "the driver would not take a decoded frame as a texture",
+                    error.into(),
+                );
                 return None;
             }
             parameters(GL_TEXTURE_EXTERNAL_OES, GL_LINEAR);
@@ -633,7 +889,12 @@ impl Gl {
             texture,
             egl_image,
             display: self.egl.display,
-            crop: [left as f32 / w, top as f32 / h, (right - left) as f32 / w, (bottom - top) as f32 / h],
+            crop: [
+                left as f32 / w,
+                top as f32 / h,
+                (right - left) as f32 / w,
+                (bottom - top) as f32 / h,
+            ],
             bounds: [
                 (left as f32 + 0.5) / w,
                 (top as f32 + 0.5) / h,
@@ -690,7 +951,8 @@ impl Gl {
         let (across, down) = dedup::sampled_size(size);
         let packed = self.sampled.size.0 as usize * 4;
         self.reading(&self.sample, frame, false);
-        self.sample.set(c"size", &[self.size.0 as f32, self.size.1 as f32]);
+        self.sample
+            .set(c"size", &[self.size.0 as f32, self.size.1 as f32]);
         self.draw(Some(&self.sampled));
         self.readback.resize(packed * down, 0);
         // SAFETY: the target just drawn is the framebuffer bound; the buffer holds its
@@ -713,23 +975,40 @@ impl Gl {
             return Seen::default();
         }
         let rows = &self.readback;
-        detector.look_sampled(size, |samples| {
+        let seen = detector.look_sampled(size, |samples| {
             for row in rows.chunks_exact(packed) {
                 samples.extend_from_slice(&row[..across]);
             }
-        })
+        });
+        if seen.cut || seen.still {
+            self.reset_quality();
+        }
+        seen
+    }
+
+    pub(super) fn reset_quality(&mut self) {
+        if let Some(q) = &mut self.quality {
+            q.valid = false;
+        }
     }
 
     /// The set of luma levels made from `frame`, making them when there is none. `spare` is a
     /// set that must stay as it is.
     fn levels_of(&mut self, frame: &Held, spare: Option<usize>) -> usize {
-        if let Some(set) = self.level_of.iter().position(|serial| *serial == frame.serial) {
+        if let Some(set) = self
+            .level_of
+            .iter()
+            .position(|serial| *serial == frame.serial)
+        {
             return set;
         }
         let set = if spare == Some(0) { 1 } else { 0 };
         self.level_of[set] = frame.serial;
         self.reading(&self.luma, frame, false);
-        self.luma.set(c"pixel", &[1.0 / self.size.0 as f32, 1.0 / self.size.1 as f32]);
+        self.luma.set(
+            c"pixel",
+            &[1.0 / self.size.0 as f32, 1.0 / self.size.1 as f32],
+        );
         self.draw(Some(&self.levels[set][0]));
         self.half.select();
         self.half.set(c"flip", &[0.0]);
@@ -747,7 +1026,10 @@ impl Gl {
         if !self.able(later) || earlier.layout != later.layout {
             return false;
         }
-        let kept = self.level_of.iter().position(|serial| *serial == later.serial);
+        let kept = self
+            .level_of
+            .iter()
+            .position(|serial| *serial == later.serial);
         let before = self.levels_of(earlier, kept);
         let after = self.levels_of(later, Some(before));
         // Coarsest first; each level starts from the vectors of the one above.
@@ -764,30 +1046,140 @@ impl Gl {
             }
             self.draw(Some(&self.flow[level]));
         }
-        self.median.select();
-        self.median.set(c"flip", &[0.0]);
-        bind(0, GL_TEXTURE_2D, self.flow[0].texture);
-        self.draw(Some(&self.smooth));
+        if self.quality.is_some() {
+            self.enhanced(earlier, later, before, after);
+        } else {
+            self.median.select();
+            self.median.set(c"flip", &[0.0]);
+            bind(0, GL_TEXTURE_2D, self.flow[0].texture);
+            self.draw(Some(&self.smooth));
 
-        self.reading(&self.warp, later, true);
-        let (w, h) = self.sizes.luma[0];
-        self.warp.set(c"cell", &[1.0 / w as f32, 1.0 / h as f32]);
-        bind(0, GL_TEXTURE_EXTERNAL_OES, earlier.texture);
-        bind(1, GL_TEXTURE_EXTERNAL_OES, later.texture);
-        bind(2, GL_TEXTURE_2D, self.smooth.texture);
-        bind(3, GL_TEXTURE_2D, self.levels[before][0].texture);
-        bind(4, GL_TEXTURE_2D, self.levels[after][0].texture);
-        self.draw(None);
+            self.reading(&self.warp, later, true);
+            let (w, h) = self.sizes.luma[0];
+            self.warp.set(c"cell", &[1.0 / w as f32, 1.0 / h as f32]);
+            bind(0, GL_TEXTURE_EXTERNAL_OES, earlier.texture);
+            bind(1, GL_TEXTURE_EXTERNAL_OES, later.texture);
+            bind(2, GL_TEXTURE_2D, self.smooth.texture);
+            bind(3, GL_TEXTURE_2D, self.levels[before][0].texture);
+            bind(4, GL_TEXTURE_2D, self.levels[after][0].texture);
+            self.draw(None);
+        }
         // SAFETY: the context is current.
         let error = unsafe {
             glFinish();
             glGetError()
         };
         if error != 0 {
-            self.broken = true;
-            self.complain("making a frame failed, no more are made", error.into());
+            if self.quality.take().is_some() {
+                // Discard this generated frame, then try the unchanged reference
+                // on the next pair. A second failure disables generation as before.
+                unsafe {
+                    glBindTexture(GL_TEXTURE_2D, self.smooth.texture);
+                    parameters(GL_TEXTURE_2D, GL_LINEAR);
+                }
+                self.complain("quality pass failed, returning to Original", error.into());
+            } else {
+                self.broken = true;
+                self.complain("making a frame failed, no more are made", error.into());
+            }
         }
         error == 0
+    }
+
+    fn enhanced(&mut self, earlier: &Held, later: &Held, before: usize, after: usize) {
+        let q = self.quality.as_ref().expect("enhanced profile");
+        let (w, h) = self.sizes.luma[0];
+        let cell = [1.0 / w as f32, 1.0 / h as f32];
+        // A repeat may refine the last source (different serial, same moment).
+        // Never carry reliability across a gap, reverse time, cut or restart.
+        let history = q.valid
+            && earlier.pts_us >= q.previous_pts
+            && earlier.pts_us.saturating_sub(q.previous_pts) < 45_000
+            && later.pts_us > earlier.pts_us
+            && later.pts_us - earlier.pts_us < 45_000;
+        let tuning = [
+            q.config.consistency,
+            q.config.residual,
+            if history { 1.0 } else { 0.0 },
+            0.0,
+        ];
+        let started = std::time::Instant::now();
+        q.filter.select();
+        q.filter.set(c"flip", &[0.0]);
+        q.filter.set(c"cell", &cell);
+        q.filter.set(c"options", &q.options());
+        q.filter.set(c"crop", &later.crop);
+        q.filter.set(c"bounds", &later.bounds);
+        bind(0, GL_TEXTURE_2D, self.flow[0].texture);
+        bind(1, GL_TEXTURE_2D, self.levels[before][0].texture);
+        bind(2, GL_TEXTURE_2D, self.levels[after][0].texture);
+        bind(3, GL_TEXTURE_EXTERNAL_OES, earlier.texture);
+        bind(4, GL_TEXTURE_EXTERNAL_OES, later.texture);
+        self.draw(Some(&self.smooth));
+        q.analyze.select();
+        q.analyze.set(c"flip", &[0.0]);
+        q.analyze.set(c"cell", &cell);
+        q.analyze.set(c"options", &q.options());
+        q.analyze.set(c"tuning", &tuning);
+        bind(0, GL_TEXTURE_2D, self.smooth.texture);
+        bind(1, GL_TEXTURE_2D, self.levels[before][0].texture);
+        bind(2, GL_TEXTURE_2D, self.levels[after][0].texture);
+        bind(3, GL_TEXTURE_2D, q.masks[1 - q.next].texture);
+        self.draw(Some(&q.masks[q.next]));
+        if q.config.debug != 0 && q.debug_age.is_multiple_of(120) {
+            // Explicit debug mode only: read source-space masks at low frequency.
+            // Includes queue wait; not an isolated GPU timer for this pass.
+            let size = q.masks[q.next].size;
+            let mut bytes = vec![0u8; size.0 as usize * size.1 as usize * 4];
+            unsafe {
+                glReadPixels(
+                    0,
+                    0,
+                    size.0 as i32,
+                    size.1 as i32,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    bytes.as_mut_ptr().cast(),
+                );
+            }
+            let mut uncertain = 0usize;
+            let mut occlusion = 0u64;
+            let mut fallback = 0usize;
+            for px in bytes.as_chunks::<4>().0 {
+                uncertain += usize::from(px[0].min(px[1]) < 128);
+                occlusion += u64::from(px[2]);
+                fallback += usize::from(px[0].max(px[1]) < 166);
+            }
+            let count = (bytes.len() / 4).max(1) as f64;
+            log(&format!(
+                "framegen debug uncertain={:.3} occlusion_disocclusion={:.3} fallback_candidates={:.3} analysis_queue_readback_ms={:.3}",
+                uncertain as f64 / count,
+                occlusion as f64 / (count * 255.0),
+                fallback as f64 / count,
+                started.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
+        self.reading(&q.reconstruct, later, true);
+        q.reconstruct.set(c"cell", &cell);
+        q.reconstruct.set(
+            c"pixel",
+            &[1.0 / self.size.0 as f32, 1.0 / self.size.1 as f32],
+        );
+        q.reconstruct.set(c"options", &q.options());
+        q.reconstruct.set(c"tuning", &tuning);
+        q.reconstruct.set(c"debug_view", &[q.config.debug as f32]);
+        bind(0, GL_TEXTURE_EXTERNAL_OES, earlier.texture);
+        bind(1, GL_TEXTURE_EXTERNAL_OES, later.texture);
+        bind(2, GL_TEXTURE_2D, self.smooth.texture);
+        bind(3, GL_TEXTURE_2D, self.levels[before][0].texture);
+        bind(4, GL_TEXTURE_2D, self.levels[after][0].texture);
+        bind(5, GL_TEXTURE_2D, q.masks[q.next].texture);
+        self.draw(None);
+        let q = self.quality.as_mut().expect("enhanced profile");
+        q.next = 1 - q.next;
+        q.previous_pts = later.pts_us;
+        q.valid = true;
+        q.debug_age = q.debug_age.wrapping_add(1);
     }
 
     /// Hands the back buffer to the compositor, to be shown at `at` (seconds on
@@ -810,7 +1202,11 @@ impl Gl {
                 // The time stays set on the window, so every frame gives its own.
                 eglPresentationTimeANDROID(display, surface, (at * 1e9) as i64);
             }
-            if eglSwapBuffers(display, surface) != 0 { 0 } else { eglGetError() }
+            if eglSwapBuffers(display, surface) != 0 {
+                0
+            } else {
+                eglGetError()
+            }
         };
         if error != 0 {
             self.swap_failures += 1;
@@ -833,7 +1229,14 @@ impl Gl {
             let mut at = [0i64];
             // SAFETY: one name and room for one value; an id this surface gave out.
             let known = unsafe {
-                (times.frame_timestamps)(self.egl.display, self.egl.surface, *id, 1, name.as_ptr(), at.as_mut_ptr())
+                (times.frame_timestamps)(
+                    self.egl.display,
+                    self.egl.surface,
+                    *id,
+                    1,
+                    name.as_ptr(),
+                    at.as_mut_ptr(),
+                )
             };
             let at = at[0] as f64 / 1e9;
             // Pending and invalid times are negative. Anything else must be a moment just
@@ -853,7 +1256,13 @@ impl Gl {
             let (name, mut interval) = ([EGL_COMPOSITE_INTERVAL_ANDROID], [0i64]);
             // SAFETY: one name and room for one value.
             let known = unsafe {
-                (times.compositor_timing)(self.egl.display, self.egl.surface, 1, name.as_ptr(), interval.as_mut_ptr())
+                (times.compositor_timing)(
+                    self.egl.display,
+                    self.egl.surface,
+                    1,
+                    name.as_ptr(),
+                    interval.as_mut_ptr(),
+                )
             };
             // Between 24 and 250 Hz, or it is not a refresh interval.
             if known != 0 && (4_000_000..=42_000_000).contains(&interval[0]) {
@@ -885,10 +1294,20 @@ fn frame_times(egl: &Egl) -> Option<FrameTimes> {
             return None;
         }
         Some(FrameTimes {
-            next_frame_id: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Handle, Handle, *mut u64) -> EGLBoolean>(next),
+            next_frame_id: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(Handle, Handle, *mut u64) -> EGLBoolean,
+            >(next),
             frame_timestamps: std::mem::transmute::<
                 *mut c_void,
-                unsafe extern "C" fn(Handle, Handle, u64, EGLint, *const EGLint, *mut i64) -> EGLBoolean,
+                unsafe extern "C" fn(
+                    Handle,
+                    Handle,
+                    u64,
+                    EGLint,
+                    *const EGLint,
+                    *mut i64,
+                ) -> EGLBoolean,
             >(stamps),
             compositor_timing: std::mem::transmute::<
                 *mut c_void,

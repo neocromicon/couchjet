@@ -25,6 +25,7 @@ use std::time::Instant;
 pub mod annexb;
 pub mod color;
 pub mod dedup;
+pub mod frame_quality;
 pub mod latency;
 pub mod motion;
 pub mod pace;

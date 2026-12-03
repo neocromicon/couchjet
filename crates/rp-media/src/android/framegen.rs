@@ -103,7 +103,10 @@ pub(super) fn mode(asked: bool) -> Option<bool> {
 /// A picture can be made between frames of this stream: 8-bit SDR, 1920x1080 at most. The
 /// passes work in 8-bit RGB, and are sized for no more than that.
 pub(super) fn fits(format: &VideoFormat) -> bool {
-    format.bit_depth == 8 && format.color == ColorSpace::Sdr709 && format.width <= 1920 && format.height <= 1080
+    format.bit_depth == 8
+        && format.color == ColorSpace::Sdr709
+        && format.width <= 1920
+        && format.height <= 1080
 }
 
 /// Wakes the thread when the decoder has rendered a frame.
@@ -123,7 +126,11 @@ impl Signal {
     fn wait(&self, longest: Duration) {
         let mut arrived = self.arrived.lock().unwrap_or_else(|p| p.into_inner());
         if !*arrived {
-            arrived = self.wake.wait_timeout(arrived, longest).unwrap_or_else(|p| p.into_inner()).0;
+            arrived = self
+                .wake
+                .wait_timeout(arrived, longest)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
         *arrived = false;
     }
@@ -181,7 +188,10 @@ impl FrameGen {
         };
         let signal = Arc::new(Signal::default());
         let raised = Arc::clone(&signal);
-        if reader.set_image_listener(Box::new(move |_| raised.raise())).is_err() {
+        if reader
+            .set_image_listener(Box::new(move |_| raised.raise()))
+            .is_err()
+        {
             log("frame generation off: no image listener");
             return None;
         }
@@ -192,22 +202,25 @@ impl FrameGen {
         let reader = Arc::new(Reader(reader));
         let (ready, started) = mpsc::sync_channel(1);
         let thread = {
-            let (window, reader, signal) = (window.clone(), Arc::clone(&reader), Arc::clone(&signal));
+            let (window, reader, signal) =
+                (window.clone(), Arc::clone(&reader), Arc::clone(&signal));
             let (shared, stop) = (Arc::clone(shared), Arc::clone(stop));
-            std::thread::Builder::new().name("rp-media-framegen".into()).spawn(move || {
-                // Everything OpenGL lives and dies on this thread.
-                let gl = match Gl::new(window, size) {
-                    Ok(gl) => {
-                        let _ = ready.send(Ok(()));
-                        gl
-                    }
-                    Err(why) => {
-                        let _ = ready.send(Err(why));
-                        return;
-                    }
-                };
-                run(gl, &reader.0, &signal, &shared, &stop, always);
-            })
+            std::thread::Builder::new()
+                .name("rp-media-framegen".into())
+                .spawn(move || {
+                    // Everything OpenGL lives and dies on this thread.
+                    let gl = match Gl::new(window, size) {
+                        Ok(gl) => {
+                            let _ = ready.send(Ok(()));
+                            gl
+                        }
+                        Err(why) => {
+                            let _ = ready.send(Err(why));
+                            return;
+                        }
+                    };
+                    run(gl, &reader.0, &signal, &shared, &stop, always);
+                })
         };
         let Ok(thread) = thread else {
             log("frame generation off: could not start its thread");
@@ -216,7 +229,13 @@ impl FrameGen {
         match started.recv() {
             Ok(Ok(())) => {
                 log(&format!("frame generation ready, {}x{}", size.0, size.1));
-                Some(Self { target, signal, stop: Arc::clone(stop), thread: Some(thread), _reader: reader })
+                Some(Self {
+                    target,
+                    signal,
+                    stop: Arc::clone(stop),
+                    thread: Some(thread),
+                    _reader: reader,
+                })
             }
             failed => {
                 // The thread is ending (it said why, or it panicked) and lets go of the window
@@ -264,7 +283,9 @@ pub(super) fn drain(codec: &MediaCodec, stop: &AtomicBool, shared: &Shared, soft
     let mut dead = false;
     while !stop.load(Relaxed) {
         match codec.dequeue_output_buffer(OUTPUT_WAIT) {
-            Ok(DequeuedOutputBufferInfoResult::Buffer(b)) if b.info().flags() & FLAG_END_OF_STREAM != 0 => {
+            Ok(DequeuedOutputBufferInfoResult::Buffer(b))
+                if b.info().flags() & FLAG_END_OF_STREAM != 0 =>
+            {
                 let _ = codec.release_output_buffer(b, false);
                 shared.eos.store(true, Relaxed);
             }
@@ -344,10 +365,13 @@ impl Due {
             } else if shared.presenting.load(Relaxed) && gl.swap(at) {
                 Counters::add(&c.presented);
                 Counters::add(&c.generated);
+                report.presented_generated += 1;
+                report.submission(now, at);
             }
         }
         if let Some((frame, at)) = self.real.take_if(|(_, at)| now >= *at - REAL_EARLY) {
             show(gl, shared, &frame, at);
+            report.submission(seconds(), at);
         }
     }
 
@@ -392,7 +416,11 @@ fn show(gl: &mut Gl, shared: &Shared, frame: &Held, at: f64) {
     let since = now.saturating_sub(frame.pts_us);
     Counters::add(&c.presented);
     Counters::record(&c.last_present_us, &c.present_us_sum, since);
-    Counters::record(&c.last_total_us, &c.total_us_sum, since + shared.lag(frame.pts_us).unwrap_or(0));
+    Counters::record(
+        &c.last_total_us,
+        &c.total_us_sum,
+        since + shared.lag(frame.pts_us).unwrap_or(0),
+    );
 }
 
 /// The newest image the reader has, and how many older ones it replaced. `None`: nothing new.
@@ -431,7 +459,14 @@ impl Drop for Watch<'_> {
 }
 
 /// Body of the drawing thread.
-fn run(mut gl: Gl, reader: &ImageReader, signal: &Signal, shared: &Shared, stop: &AtomicBool, always: bool) {
+fn run(
+    mut gl: Gl,
+    reader: &ImageReader,
+    signal: &Signal,
+    shared: &Shared,
+    stop: &AtomicBool,
+    always: bool,
+) {
     // First, so it is dropped after everything else made here.
     let _watch = Watch { shared, stop };
     let c = &shared.counters;
@@ -450,12 +485,17 @@ fn run(mut gl: Gl, reader: &ImageReader, signal: &Signal, shared: &Shared, stop:
         if gl.refused() {
             // Nothing reaches the screen this way; the frames go on being taken until the
             // sink closes the session, so the decoder is never left waiting for a buffer.
-            give_up(shared, "this device does not take decoded frames as textures, or the window does not take them");
+            give_up(
+                shared,
+                "this device does not take decoded frames as textures, or the window does not take them",
+            );
         }
         let now = seconds();
         due.present(&mut gl, shared, &mut report, now);
         let Some((image, replaced)) = newest(reader) else {
-            let until = due.next().map_or(POLL, |next| Duration::from_secs_f64((next - now).max(0.0)));
+            let until = due
+                .next()
+                .map_or(POLL, |next| Duration::from_secs_f64((next - now).max(0.0)));
             signal.wait(until.min(POLL));
             continue;
         };
@@ -473,9 +513,18 @@ fn run(mut gl: Gl, reader: &ImageReader, signal: &Signal, shared: &Shared, stop:
         }
         let looked = Instant::now();
         let seen = gl.look(&mut detector, &frame);
+        report.cuts += u32::from(seen.cut);
+        report.stills += u32::from(seen.still);
         let looked_us = looked.elapsed().as_micros() as u64;
-        let at_us = frame.pts_us.saturating_sub(shared.lag(frame.pts_us).unwrap_or(0));
-        let step = pacer.frame(Arrival { at_us, seen, shown: !through, able: gl.able(&frame) });
+        let at_us = frame
+            .pts_us
+            .saturating_sub(shared.lag(frame.pts_us).unwrap_or(0));
+        let step = pacer.frame(Arrival {
+            at_us,
+            seen,
+            shown: !through,
+            able: gl.able(&frame),
+        });
         c.framegen_behind.store(pacer.behind(), Relaxed);
         report.repeats += u32::from(step.repeat);
         report.held += u32::from(step.held);
@@ -534,15 +583,30 @@ struct Report {
     held: u32,
     /// Decoded frames replaced by a newer one before this thread took them.
     replaced: u32,
+    presented_generated: u32,
+    cuts: u32,
+    stills: u32,
+    submission_count: u32,
+    submission_abs_us: f64,
+    submission_max_us: f64,
+    started: Option<Instant>,
 }
 
 impl Report {
+    fn submission(&mut self, now: f64, slot: f64) {
+        let error = (now - slot).abs() * 1e6;
+        self.submission_count += 1;
+        self.submission_abs_us += error;
+        self.submission_max_us = self.submission_max_us.max(error);
+    }
+
     fn made(&mut self, took_us: u64) {
         self.made += 1;
         self.made_us += took_us;
     }
 
     fn frame(&mut self, behind: bool) {
+        let started = *self.started.get_or_insert_with(Instant::now);
         self.frames += 1;
         if self.frames < REPORT_EVERY {
             return;
@@ -563,6 +627,23 @@ impl Report {
             self.held,
             self.replaced,
         ));
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        log(&format!(
+            "framegen input_fps={:.2} unique_observed_fps={:.2} generated_submitted_fps={:.2} generated_computed={} repeats={} repeats_not_shown={} generated_discarded={} source_superseded={} cuts={} stills={} slot_submission_abs_mean_us={:.0} slot_submission_abs_max_us={:.0}",
+            f64::from(self.frames + self.replaced) / elapsed,
+            f64::from(self.frames - self.repeats) / elapsed,
+            f64::from(self.presented_generated) / elapsed,
+            self.made,
+            self.repeats,
+            self.left_out,
+            self.skipped + self.late,
+            self.replaced,
+            self.cuts,
+            self.stills,
+            self.submission_abs_us / f64::from(self.submission_count.max(1)),
+            self.submission_max_us,
+        ));
         *self = Self::default();
+        self.started = Some(Instant::now());
     }
 }
