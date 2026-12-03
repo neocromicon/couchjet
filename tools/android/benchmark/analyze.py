@@ -136,7 +136,7 @@ def analyze(folder, start=None, end=None):
                 capture={k:v for k,v in native.items() if k not in ('events','presentations')})
 
 
-def compare(root):
+def compare(root, baseline=None):
     root = Path(root)
     runs = []
     for meta in sorted(root.glob('*/meta.json')):
@@ -160,6 +160,24 @@ def compare(root):
                              display_gap_p90_ms=distribution([r['compositor']['gap_ms']['p90'] for r in rows]))
     output = dict(schema=1, runs=runs, variants=summary,
                   methods='Raw CLOCK_MONOTONIC windows; weighted callback FPS; nearest-rank percentiles. Low FPS percentiles describe engine callback windows, not per-frame latency. Three repetitions are descriptive, not a population confidence interval.')
+    refs={r['meta']['name'].rsplit('_r',1)[1]:r for r in runs if r['valid'] and r['meta']['name'].startswith('ref_r')}
+    output['paired_reference_deltas']={}
+    for name,rows in groups.items():
+        if name=='ref':continue
+        pairs=[]
+        for r in rows:
+            rep=r['meta']['name'].rsplit('_r',1)[-1];ref=refs.get(rep)
+            if not ref:continue
+            gap=r['compositor']['gap_ms'];refgap=ref['compositor']['gap_ms']
+            pairs.append(dict(repetition=rep,output_fps=r['metrics']['fps_presented']['weighted_mean']-ref['metrics']['fps_presented']['weighted_mean'],
+                actual_display_fps=r['compositor']['unique_display_fps']-ref['compositor']['unique_display_fps'] if r['compositor']['available'] and ref['compositor']['available'] else None,
+                gap_p99_ms=gap['p99']-refgap['p99'] if gap['p99'] is not None and refgap['p99'] is not None else None))
+        output['paired_reference_deltas'][name]=pairs
+    if baseline:
+        prior=json.loads(Path(baseline).read_text(encoding='utf-8-sig'))
+        output['baseline_comparison']=dict(file=str(Path(baseline).resolve()),
+            note='Check scene, camera, codec, input and thermal conditions before attributing cross-session differences to code.',
+            output_fps_delta={name:stats['fps']['mean']-prior['variants'][name]['fps']['mean'] for name,stats in summary.items() if name in prior['variants']})
     (root/'comparison.json').write_text(json.dumps(output,indent=2),encoding='utf-8')
     lines=['| Run | Valid | Output FPS | Generated FPS | Gap p90/p95/p99 ms | 16.67 / 33.33 ms | Battery C |',
            '|---|---|---:|---:|---|---|---|']

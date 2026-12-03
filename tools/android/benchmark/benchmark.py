@@ -204,14 +204,14 @@ def main():
         q.add_argument('--cooldown',type=int,default=16)
         for key in ('reader','clock','fences','hybrid'):q.add_argument('--'+key,action=argparse.BooleanOptionalAction,default=None)
     q=sub.add_parser('approve');q.add_argument('--output',type=Path,required=True);q.add_argument('--run-id',required=True)
-    q=sub.add_parser('analyze');q.add_argument('--output',type=Path,required=True)
+    q=sub.add_parser('analyze');q.add_argument('--output',type=Path,required=True);q.add_argument('--baseline',type=Path)
     a=p.parse_args()
     if a.command=='approve':
         gate=json.loads((a.output/'scene-gate.json').read_text(encoding='utf-8'))
         if gate['run_id']!=a.run_id:raise RuntimeError('Stale scene approval')
         write_json(a.output/'approved-scene.json',dict(run_id=a.run_id));return
     if a.command=='analyze':
-        result=compare(a.output);print(json.dumps(result['variants'],indent=2));return
+        result=compare(a.output,a.baseline);print(json.dumps(result['variants'],indent=2));return
     d=Device(a.adb,a.serial)
     if a.command in ('status','restore','abort'):
         print(json.dumps(d.rpc(a.command),indent=2));return

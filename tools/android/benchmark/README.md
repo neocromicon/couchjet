@@ -58,10 +58,11 @@ After reconnecting from a crash, reopen Couchjet so its saved settings recover, 
 
 ```powershell
 python tools/android/benchmark/benchmark.py analyze --output C:\CouchjetResults\matrix
+python tools/android/benchmark/benchmark.py analyze --output C:\CouchjetResults\matrix --baseline C:\CouchjetResults\previous\comparison.json
 python -m unittest discover -s tools/android/benchmark -p 'test_*.py'
 ```
 
-Per run: requested/meta JSON, original/restored config hashes, source commit/version, controller values, raw engine stats, native source-linked events, raw EGL frame-ID presentation queries, app telemetry, ADB telemetry, start/end counters, redacted full report and app logcat. `analysis.json`, `comparison.json` and `comparison.md` contain machine-readable data and every repetition.
+Per run: requested/meta JSON, original/restored config hashes, source commit/version, controller values, raw engine stats, native source-linked events, raw EGL frame-ID presentation queries, app telemetry, ADB telemetry, start/end counters, redacted full report and app logcat. `analysis.json`, `comparison.json` and `comparison.md` contain machine-readable data and every repetition. The JSON also includes paired deltas against each repetition's reference, optional previous-session deltas, and first/last-minute windows for 900-second runs. `--label` names a single-case combination or long run without hiding its full configuration.
 
 All native and app data use CLOCK_MONOTONIC/System.nanoTime. Only complete engine-stat intervals contained in the measurement window contribute to FPS; means are duration-weighted. Median and 1st/5th/10th percentiles describe raw callback-window FPS, not individual frame latency. Nearest-rank gap percentiles use every distinct valid **actual** display timestamp inside the same window. Duplicate display timestamps are counted separately, not as zero gaps or extra refreshes. The 16.67/33.33 ms bins use ±1 ms. Missing extension/timestamps are unavailable, never evidence of zero presentation. Lifecycle EGL counts are submissions, not actual display proof.
 
