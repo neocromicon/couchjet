@@ -17,6 +17,12 @@ permissions:
 
 jobs:
   build:
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
+    concurrency:
+      group: couchjet-android-signing
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
 
     steps:
@@ -109,3 +115,51 @@ jobs:
           path: apps/android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14
+
+  pr-check:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4.0.3
+
+      - name: Install Android NDK
+        run: |
+          sdkmanager --version
+          sdkmanager --install "ndk;27.1.12297006"
+          
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+          pkg-config --modversion alsa
+          
+      - name: Setup Rust
+        run: |
+          rustup show
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+
+      - name: Test media logic and production frame-generation shaders
+        run: |
+          cargo test -p rp-media --lib --locked
+          cargo clippy -p rp-media --target aarch64-linux-android --locked -- -D warnings
+          node tools/framegen/run.mjs
+
+
+      - name: Compile Android and test without release secrets
+        working-directory: apps/android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug -Pcouchjet.posthogKey=
