@@ -176,6 +176,7 @@ pub struct Step {
     pub repeat: bool,
     /// A generated frame was due but not made: a cut, or a picture that stands still.
     pub held: bool,
+    pub reason: Option<&'static str>,
 }
 
 /// Presentation times for a frame and the generated one in front of it, in seconds on the
@@ -299,7 +300,7 @@ impl Pacer {
         if repeat {
             self.repeats += 1;
             if self.repeats == 1 && self.rhythm >= RHYTHM && (shown || generating) {
-                return Step { turn: Turn::LeftOut, repeat, held: false };
+                return Step { turn: Turn::LeftOut, repeat, held: false,reason:Some("repeat_suppressed") };
             }
         }
         // A new picture whose predecessor's repeat was left out.
@@ -309,11 +310,11 @@ impl Pacer {
             self.repeats = 0;
         }
         // Nothing is made between a picture and its repeat.
-        let gap_us = self
+        let gap_raw = self
             .before_us
             .filter(|_| !repeat)
-            .map(|before| at_us.saturating_sub(before))
-            .filter(|gap| (1..=MAX_GAP_US).contains(gap));
+            .map(|before| at_us.saturating_sub(before));
+        let gap_us=gap_raw.filter(|gap| (1..=MAX_GAP_US).contains(gap));
         if let Some(gap_us) = gap_us {
             // Taken over at once when repeats start or stop being left out: the average would
             // slide between the two intervals for a second, through slots that are neither
@@ -330,16 +331,16 @@ impl Pacer {
         if shown {
             // A rest runs out here as well, or it would never end while every frame is only
             // watched.
+            let reason=Some(if !able{"not_started_unsupported"}else if self.rest>0{"not_started_overload"}else{"not_started_source_already_shown"});
             self.rest = self.rest.saturating_sub(1);
-            return Step { turn: Turn::Watched, repeat, held: false };
+            return Step { turn: Turn::Watched, repeat, held: false,reason };
         }
         let due = gap_us.is_some() && self.rest == 0 && generating;
         let held = due && (seen.cut || seen.still);
         let between = due && !held;
-        if !between {
-            self.rest = self.rest.saturating_sub(1);
-        }
-        Step { turn: Turn::Show { between }, repeat, held }
+        let reason=if between{None}else{Some(if !able{"not_started_unsupported"}else if repeat{"not_started_repeat"}else if self.rest>0{"not_started_overload"}else if !generating{"not_started_cadence"}else if gap_raw.is_none(){"not_started_no_predecessor"}else if gap_us.is_none(){"not_started_gap_out_of_range"}else if seen.cut{"not_started_cut"}else if seen.still{"not_started_still"}else{"not_started_not_due"})};
+        if !between { self.rest = self.rest.saturating_sub(1); }
+        Step { turn: Turn::Show { between }, repeat, held,reason }
     }
 
     /// The processor was run for the frame in hand and took `took_us`, the look for a repeat
@@ -1334,3 +1335,5 @@ mod sim {
         assert_eq!(always.made_in(0..600), 0);
     }
 }
+
+#[cfg(test)]mod reason_tests{use super::*;#[test]fn definite_reasons_do_not_change_decisions(){let mut p=Pacer::new(true);let step=p.frame(Arrival{at_us:0,seen:Seen::default(),shown:false,able:true});assert_eq!(step.reason,Some("not_started_no_predecessor"));let step=p.frame(Arrival{at_us:100000,seen:Seen::default(),shown:false,able:true});assert_eq!(step.reason,Some("not_started_gap_out_of_range"));let step=p.frame(Arrival{at_us:133333,seen:Seen{cut:true,..Seen::default()},shown:false,able:true});assert_eq!(step.reason,Some("not_started_cut"));p.rest=2;let step=p.frame(Arrival{at_us:166666,seen:Seen::default(),shown:false,able:true});assert_eq!(step.reason,Some("not_started_overload"));}}

@@ -596,7 +596,6 @@ fn run(
         report.life.add("repeat_detected", u64::from(seen.repeat));
         report.life.add("still_detected", u64::from(seen.still));
         report.life.add("cut_detected", u64::from(seen.cut));
-        let resting = pacer.resting();
         let step = pacer.frame(Arrival {
             at_us,
             seen,
@@ -606,25 +605,7 @@ fn run(
         c.framegen_behind.store(pacer.behind(), Relaxed);
         report.repeats += u32::from(step.repeat);
         report.held += u32::from(step.held);
-        if !seen.repeat {
-            if !through {
-                report
-                    .life
-                    .event(frame.pts_us, "not_started_passthrough_or_cadence");
-            } else if seen.cut {
-                report.life.event(frame.pts_us, "not_started_cut");
-            } else if seen.still {
-                report.life.event(frame.pts_us, "not_started_still");
-            } else if resting {
-                report.life.event(frame.pts_us, "not_started_overload");
-            } else if !gl.able(&frame) {
-                report.life.event(frame.pts_us, "not_started_unsupported");
-            } else if !matches!(step.turn, Turn::Show { between: true }) {
-                report
-                    .life
-                    .event(frame.pts_us, "not_started_gap_or_cadence");
-            }
-        }
+        if !seen.repeat && let Some(reason)=step.reason{report.life.event(frame.pts_us,reason);}
         match step.turn {
             Turn::LeftOut => {
                 report.life.event(frame.pts_us, "repeat_suppressed");
