@@ -2,6 +2,15 @@ name: Build Couchjet Android
 
 on:
   workflow_dispatch:
+  push:
+    branches: [feat/android-adaptive-frame-generation]
+  pull_request:
+    paths:
+      - 'apps/android/**'
+      - 'crates/rp-media/**'
+      - 'crates/rp-ffi/**'
+      - 'tools/framegen/**'
+      - '.github/workflows/android-build.yml'
 
 permissions:
   contents: read
@@ -40,6 +49,12 @@ jobs:
           rustup target add aarch64-linux-android
           cargo install cargo-ndk --locked
 
+      - name: Test media logic and production frame-generation shaders
+        run: |
+          cargo test -p rp-media --lib --locked
+          cargo clippy -p rp-media --target aarch64-linux-android --locked -- -D warnings
+          node tools/framegen/run.mjs
+
       - name: Generate test signing key
         run: |
           keytool -genkeypair \
@@ -62,7 +77,15 @@ jobs:
           COUCHJET_KEY_PASSWORD: android
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon assembleRelease -Pcouchjet.posthogKey=
+          ./gradlew --no-daemon testDebugUnitTest assembleRelease -Pcouchjet.posthogKey=
+
+      - name: Upload frame-generation measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: framegen-synthetic-quality
+          path: target/framegen-test/report.json
+          if-no-files-found: warn
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
