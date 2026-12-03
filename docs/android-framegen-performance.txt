@@ -1,0 +1,287 @@
+Couchjet – Android Frame Generation: Performanceoptimierung
+3. Dezember 2026 – Branch perf/android-framegen-mobile
+Gesicherte Ausgangsbasis: 32a5a05f9afef537c142237f1a897be978b74528
+
+Ergebnis und belegbare Aussagen
+
+Performance+ ist ein zusätzliches Profil. Original, Performance, Balanced und
+Quality bleiben erhalten. Alle vier Verbesserungen aus führen jetzt tatsächlich
+zum Originalpfad: keine Qualitätsprogramme/-masken, kein RGB-Donorfilter, keine
+zusätzliche Analyse und keine adaptive Rekonstruktion. Die manuelle PSN-Account-ID-
+Registrierung sowie Netzwerk, Audio und Controller wurden nicht geändert.
+
+Die Pixel-Messungen des Auftraggebers sind die Hardwarebasis: Original 58–60 FPS,
+Performance mit allen Funktionen 40–45 FPS, mit ausgeschalteten Funktionen 38–50 FPS.
+Der neue Code wurde nicht auf diesem Pixel vermessen. 58–60 FPS, thermische Vorteile
+oder geringere Eingabelatenz werden deshalb ausdrücklich nicht behauptet.
+
+1. Ursachenanalyse am tatsächlichen Code
+
+Bestätigt: Die alte Filter-Pipeline lief bei ausgeschalteten Qualitätsoptionen
+weiter. filter.frag führt je Richtung neun Donorkandidaten aus. Jeder Kandidat
+kostet im Performance-Profil vier Patch-Taps mit jeweils zwei externen RGB-Lese-
+operationen. Anschließend kommen eine erneute Patchbewertung und neun weitere
+Patchbewertungen zur x/y-Verfeinerung hinzu:
+  je Richtung: (9 + 1 + 9) * 4 * 2 = 152 externe RGB-Abfragen
+  beide Richtungen: 304 externe RGB-Abfragen je Vektorzelle
+Bei 120x68 Zellen sind das nominal 2.480.640 externe RGB-Abfragen pro Zwischenbild.
+Hinzu kommen Flow-/Luma-Abfragen, 162 paarweise Distanzbewertungen für den Medoid,
+Arrays für neun Vektoren und neun Gewichte pro Richtung sowie exponentielle Gewichte.
+
+Diese Quellcodezählung ist keine Messung tatsächlicher Speichertransaktionen:
+Compiler-CSE, Cachetreffer, Texturfilterung und YUV-Konvertierung des Treibers können
+die physikalischen Kosten verändern. Registerbelegung, Spills und Mali-Cacheverhalten
+wurden nicht gemessen. Die großen lokalen Arrays und vielen lebenden Werte sind
+plausible Registerdruck-Risiken, keine nachgewiesenen Mali-Spills.
+
+Bestätigt: analyze.frag war ein zusätzlicher Pass, adaptive.frag ein anderer
+Vollauflösungspass. Das Abschalten der Schalter entfernte den gemeinsamen Filter
+nicht. Bidirektionales Block Matching, Luma-Pyramiden und die schon vorhandenen
+glFinish-/Detector-Readbacks wurden gegenüber Original beibehalten. Diese alten
+Synchronisationspunkte allein erklären den Unterschied nicht. Mehr vorgelagerte
+GPU-Arbeit kann ihre CPU-Wartezeit jedoch verlängern.
+
+Original: Luma -> bidirektionales Matching -> Komponentenmedian -> Original-Warp.
+Bisher erweitert: gleiche Basis -> RGB-Medoid + 3x3-Verfeinerung -> Analyse -> Warp.
+Performance+: gleiche Basis -> fünf Donoren -> selektive Kreuzverfeinerung
+                 -> gemeinsame Analyse -> kompakte Vollauflösungsrekonstruktion.
+Alle Optionen aus: direkt die vollständige Originalroute.
+
+2. Neue Architektur und Kosten
+
+Performance+ untersucht pro Richtung nur Zentrum und vier Nachbarvektoren. Es
+verwendet vier diagonale RGB-Patch-Taps und günstige absolute Luma-Differenzen zur
+Kantenbegrenzung. Es gibt keine Kandidatenarrays, keine quadratische Medoid-Schleife
+und keine exp-Gewichte. Eine vollständig Luma-basierte Suche wurde getestet und
+verworfen: ihr Farb-/Detailverlust war im synthetischen Korpus zu groß.
+
+Donorfilter: 5 * 4 * 2 * 2 = 80 externe RGB-Abfragen je Zelle statt 304.
+Optionale Verfeinerung: zunächst vier RGB-Patch-Taps je Richtung; nur bei einem
+Patchfehler über 0,035 werden vier Kreuzpositionen versucht. Höchstens weitere
+80 externe RGB-Abfragen je Zelle. Zusammen maximal 160 statt 304, bei guten
+Korrespondenzen 96. Ohne den optionalen Verfeinerungspass bleiben 80.
+Die tatsächliche Anzahl selektiv verfeinerter Zellen ist noch nicht gemessen.
+
+Die Verfeinerung ist ein eigener, kleiner Pass auf dem 120x68-Vektorfeld. Dadurch
+kann sie gesondert gemessen und bei Überlast vollständig ausgelassen werden. Es
+wird kein zusätzliches Vollauflösungsbild allokiert: der feinste vorhandene Flow-
+Target wird nach dem Donorfilter als Ziel wiederverwendet; der Quellbuffer ist smooth.
+Der zusätzliche kleine FBO-Wechsel ist eine reale Zusatzkostenposition. Ob er sich
+auf Mali gegenüber einer fusionierten Variante auszahlt, müssen die Timer zeigen.
+
+Die Vollauflösungsrekonstruktion liest einen gepackten bidirektionalen Vektor und
+korrigiert beide Quellpositionen mit je einem weiteren Flow-Read. Dann kommen zwei
+Masken-Abfragen, zwei native RGB-Quellen und bei Adaptive ein späteres Quellbild.
+Normalfall: maximal drei externe RGB-Abfragen pro Ausgabepixel, drei Flow-Abfragen,
+zwei Masken-Abfragen. Das ist bei externen RGB-Leseoperationen keine garantierte
+Reduktion gegenüber dem bisherigen Performance-Warp; dort kann der Compiler
+identische Abfragen ebenfalls zusammenfassen. Die primäre strukturelle Einsparung
+liegt im Vektorfilter. Gegenüber Balanced/Quality entfallen komplexe Gather und
+native RGB-Gradienten, zusätzliche Quality-Iterationsversuche und viele temporäre Werte.
+
+Sichtbarkeit, Confidence, zeitliche Maskendämpfung und Kanteninformationen werden
+weiterhin im gemeinsamen niedrig aufgelösten Analysepass wiederverwendet. Native
+Auflösung und Streamanforderung bleiben gleich; kein globaler Weichzeichner.
+
+3. Tatsächliches Überspringen deaktivierter Arbeit
+
+Die Featurekombination wird vor dem Stream als spezialisierte Shader-Variante
+kompiliert. NO_OCCLUSION entfernt inverse Konsistenzabfragen im Analysepass;
+NO_CONFIDENCE entfernt alternative Korrespondenzen und lokale Confidence-Bewertung;
+NO_EDGE entfernt Kantengewichte/Gather; NO_ADAPTIVE entfernt die adaptive Quellwahl.
+Sind Confidence und Disocclusion beide aus, wird die Analyse bei ausgeschaltetem
+visuellem Debug vollständig ausgelassen und der Warp benötigt keine Maskenabfragen.
+Kantenerhaltende Donorauswahl kann weiterhin für die aktivierte Edge-Funktion laufen.
+Einzelne verbleibende Features teilen sich deshalb bewusst den Donorfilter.
+Sind alle vier aus, werden die gemeinsamen Erweiterungen vollständig umgangen.
+
+Es gibt keine Shader-Kompilierung im aktiven Stream. Die Laststeuerung verwendet
+bereits kompilierte Programme und überspringt nur die optionale Verfeinerung.
+Die bisherigen Profile bleiben bei vollständig aktivierten Funktionen als Referenz
+erhalten. Ihre eigenen teuren gemeinsamen Suchverfahren werden nicht heimlich durch
+Performance+ ersetzt.
+
+4. GPU-Profiling und CPU-Wartezeiten
+
+GPU performance diagnostics ist unabhängig von den visuellen Debug-Ansichten.
+Bei vorhandenem GL_EXT_disjoint_timer_query werden nicht verschachtelte
+GL_TIME_ELAPSED_EXT-Queries verwendet. Ergebnisse werden erst nach mindestens drei
+Interpolationen und nur bei QUERY_RESULT_AVAILABLE gelesen. Ein begrenzter Pool
+verhindert unbegrenzte Allokation; bei vollem Pool werden Messungen ausgelassen,
+statt auf die GPU zu warten. Disjoint-Ereignisse verwerfen ausstehende und noch
+nicht veröffentlichte GPU-Messwerte.
+
+Alle 120 Interpolationen werden Mittelwerte und Sampleanzahl exportiert für:
+- Luma-Pyramide (inklusive vorhandener Cache-Wiederverwendung),
+- Block Matching, bidirektional,
+- Vektorfilter,
+- optionale Bewegungsverfeinerung (separat bei Performance+),
+- Confidence-/Disocclusion-Analyse,
+- Vollauflösungsrekonstruktion.
+Bei den alten erweiterten Profilen bleiben Filter und Verfeinerung fusioniert:
+deren Zeit erscheint gemeinsam unter filter_with_fused_refinement. Eine isolierte
+Verfeinerungszeit für diese Legacy-Shader wird nicht erfunden. Performance+ liefert
+dafür den eigenen Eintrag optional_refinement. Original hat keinen solchen Pass.
+
+total_stage_mean_sum ist ausdrücklich die Summe der Mittelwerte der nicht
+überlappenden GPU-Stufen, kein verschachtelter Gesamtquery und keine Garantie für
+identische Samplegruppen. CPU-Wartezeiten werden getrennt bezeichnet (cpu_ms):
+finish_wait, detector_readback, buffer_release_finish, egl_swap, framegen_cpu_wall,
+presentation_planning. buffer_release_finish enthält auch die anschließenden
+Textur-/Image-Freigaben; presentation_planning erfasst die Pacer-Slotberechnung.
+Der CPU-Gesamtwert startet vor den Interpolationspässen und endet nach glFinish;
+er umfasst nicht den vorherigen Detector-Look und ersetzt keine Decoder-Gesamtzeit.
+Implizite Acquire-Fence-Wartezeiten beim Sampling importierter Decoderbilder sind
+damit nicht separat isoliert; sie können in Stufen-/Gesamtzeiten enthalten sein.
+
+Fehlt die Erweiterung/eine Funktion, steht timer_queries=false im Export. Dann
+werden ausschließlich CPU-Zeiten ausgegeben, keine vermeintlichen GPU-Zeiten.
+Die native Query-Ausführung auf der Mali-G710 ist noch nicht praktisch validiert.
+Profiling kann GPU-Scheduling beeinflussen; die Messung ist nicht kostenlos. Es
+werden dafür keine neuen glFinish-Aufrufe oder Pixel-Readbacks eingeführt.
+
+Die letzten 160 nativen Diagnosezeilen sind über eine begrenzte, synchronisierte
+Textablage erreichbar. Report a problem hängt sie an den vorhandenen Smartphone-
+Report an. Neue Streams setzen diesen Teil zurück. Export funktioniert auch nach
+dem Streamende. Visueller Debug bleibt für Performancevergleiche ausgeschaltet.
+
+5. Synchronisation: geprüft, bewusst nicht blind entfernt
+
+glFinish vor Freigabe importierter Decoderbilder bleibt erhalten. Ohne geeignete
+Fence-/AHardwareBuffer-Lebensdauerkopplung darf der Decoder diese Bilder nicht
+zurückbekommen, während die GPU sie noch liest. Eine sichere Fence-Queue würde
+zusätzliche gehaltene AImages benötigen; die vorhandenen Reader-Limits und das
+Verhalten des echten Mali-Treibers müssen vor einer solchen Umstellung geprüft werden.
+
+Der synchrone Detector-Readback bleibt bestehen. Ein PBO allein beseitigt das
+Abhängigkeitsproblem nicht: Pacer benötigt die Wiederholungs-/Schnittentscheidung
+des aktuellen Frames. Eine Auswertung eines älteren PBO-Ergebnisses müsste samt
+zugehörigem Bild und Zeitstempel gepuffert werden. Das verändert Verzögerung und
+Bildreihenfolge. Für diesen Optimierungsschritt wird deshalb zunächst die zusätzliche
+GPU-Arbeit reduziert und die vorhandene Wartezeit messbar gemacht. Asynchrone
+Detector-Readbacks und Decoder-Fence-Queues wurden nicht implementiert.
+
+6. Optionale Laststeuerung
+
+Adaptive processing load ist für Performance+ separat einschaltbar, standardmäßig
+aus. Nach acht aufeinanderfolgenden abgeschlossenen Interpolationen über 18 ms wird
+der optionale Verfeinerungspass ausgelassen. Erst nach 120 aufeinanderfolgenden
+Interpolationen unter 12 ms kehrt er zurück. Dazwischen bleibt die Stufe stabil.
+Die Steuerung verwendet ehrlich bezeichnete CPU-Wallzeit bis zum vorhandenen
+glFinish, keine vorgetäuschte GPU-Stufenzeit. Zustandswechsel stehen im Diagnoseexport.
+Quellauflösung und Zahl geplanter generierter Bilder werden dabei nicht verändert.
+Der bestehende Pacer-Überlastschutz bleibt die letzte Sicherung. Es gibt keinen
+neuen Mechanismus, der zur Kaschierung von Überlast künstliche Duplikate als neue
+Bewegungsbilder ausgibt. Lokal unsichere Bereiche dürfen weiterhin Quellen übernehmen.
+
+7. Tests und Qualitätsmessung
+
+107 Medien-Unit-Tests bestehen, einschließlich neuem Hysteresetest. Der vollständige
+Workspace-Testlauf bestand mit 712 Tests; wie beim Basisstand wurden die vier
+belegten Windows-spezifischen Decoder-/UDP-Fehler gezielt ausgenommen, fünf Tests
+sind regulär ignoriert. Workspace-Clippy und Android-Medien-Clippy bestanden.
+deslop-please ist auf diesem Host weiterhin nicht verfügbar.
+
+Der produktive Shader-Harness testet alle vier erweiterten Profile, alle 15
+nichtleeren Featurekombinationen als kompilierte Varianten, Debug-Ansichten,
+History und Refinement-Ablation. Performance+ wird mit dem tatsächlichen separaten
+Filter-/Verfeinerungspfad gerendert. Sechs bewegte Szenen müssen Original beim RGB-
+Fehler schlagen und sich von einer Quellbildduplikation unterscheiden; der Schwenk
+muss besser als Duplikation sein. Statische Bilder bleiben erhalten. Harte Schnitte
+und der aus identischen Endpunkten nicht rekonstruierbare Richtungswechsel bleiben
+als dokumentierte Stressfälle im Korpus.
+
+Mittlerer absoluter RGB-Bytefehler (256x144, echter synthetischer Zwischenzeitpunkt):
+Szene             Original   Performance   Performance+
+Schwenk            15,658      11,876        13,898
+Dünne Linie        12,736      11,225        11,965
+Gitter             42,065      40,322        40,956
+Repetition         34,194      24,891        25,606
+Überlagerung       16,320      15,174        15,951
+Freilegung         13,045      10,985        12,155
+
+Über diese sechs Szenen liegt Performance+ 10,06 % unter Original gegenüber 14,58 %
+beim bisherigen Performance. Etwa 69 % des mittleren synthetischen Fehlergewinns
+bleiben damit erhalten. Die günstigere Pipeline verliert sichtbar messbare Qualität;
+besonders beim Schwenk bleibt Performance besser. Dies sind Entwicklungskorpus-
+Ergebnisse, keine unabhängige Aussage über alle Spiele oder die wahrgenommene Qualität.
+Die vollständigen Zahlen und die Variante ohne Verfeinerung stehen im JSON.
+Ohne Verfeinerung steigt der Schwenkfehler beispielsweise auf 15,888 und der
+Linienfehler auf 13,904, jeweils über Original. Die optionale Laststeuerung kann
+somit einen deutlichen lokalen Qualitätsverlust verursachen; sie ist kein kostenloser
+Geschwindigkeitsgewinn und bleibt für den ersten A/B-Vergleich ausgeschaltet.
+
+Keine mobilen GPU-Stufenzeiten, thermischen Dauerwerte oder Energie-/Latenzgewinne
+wurden bislang gemessen. mediump wurde nicht pauschal eingesetzt: normalisierte
+1080p-Koordinaten und quantisierte Bewegungsvektoren benötigen ausreichend Präzision;
+ein Vorteil mit nachgewiesen gleicher Bildqualität wurde hier nicht belegt.
+
+8. Anleitung für den nächsten Pixel-7-Pro-Test
+
+Start: 1080p, Sharpest, 30 FPS, HDR aus, Performance+, alle vier Verbesserungen an,
+visueller Debug aus, Adaptive processing load zunächst aus.
+GPU performance diagnostics an, danach Stream neu starten. Mindestens 15–20 Sekunden
+dieselbe reproduzierbare Kamerafahrt spielen. Stream beenden; Settings -> Help ->
+Report a problem / Copy report verwenden. Der Anhang Frame generation profiling
+muss requested_profile=4 und timer_queries=true oder false zeigen.
+
+Vergleichsläufe mit identischen Bedingungen:
+1. Original + Profiling für die GPU-Basiskosten und CPU-Wartezeiten.
+2. Bisheriges Performance mit allen Funktionen für die unveränderte Qualitätsbasis.
+3. Performance, alle vier aus: effective_original=true muss erscheinen.
+4. Performance+ mit allen Funktionen, feste Laststufe.
+5. Performance+ mit Adaptive processing load an, um das Auslassen der optionalen
+   Verfeinerung und die Wiederherstellung mit Hysterese zu beobachten.
+
+Bitte FPS, gpu_ms-Stufen, cpu_ms-Wartezeiten und framegen_behind gemeinsam prüfen.
+Für thermische Dauerläufe Profiling anschließend wieder aus und je Profil 10–15
+Minuten unter vergleichbaren Temperaturen testen. 33,33 ms pro Quellbild sind
+kein vollständig freies GPU-Budget: Decoder, Präsentation und andere Arbeit benötigen
+ebenfalls Zeit. Die genaue zulässige Stufenzeit muss aus diesen Messungen folgen.
+
+Das Test-APK wird wie bisher mit einem frischen Workflow-Testschlüssel signiert.
+Ein Update einer anders signierten Installation benötigt denselben eigenen Keystore,
+wenn Appdaten erhalten bleiben sollen. Der Registrierungs-Code bleibt unverändert.
+
+9. Geänderte Dateien
+
+android/gl.rs: Profilwahl, echte Originalroute bei Null-Features, spezialisierte
+Programme, optionaler Refinement-Pass mit Buffer-Recycling, Timergrenzen.
+android/profiling.rs (neu): begrenzter asynchroner EXT-Query-Pool, Disjoint-
+Behandlung, getrennte CPU-Messungen und Smartphone-Messwertablage.
+android/framegen.rs: CPU-Zeitstempel um die Pacer-Slotberechnung.
+frame_quality.rs: zusätzliche Profil-ID 4, Profiling-/Lastschalter, Reportablage,
+Hysterese und Tests. Alte Profil-IDs 0–3 bleiben gültig.
+shaders/mobile_filter.frag (neu): fünf Donoren und separat kompilierbare Verfeinerung.
+shaders/mobile.frag (neu): kompakte native Rekonstruktion.
+shaders/analyze.frag, adaptive.frag, filter.frag, quality.glsl: echte compile-time
+Featurevarianten und Entfernen deaktivierter Abfragen.
+rp-ffi/src/lib.rs: Android-JNI für unabhängiges Profiling, Laststeuerung und Report.
+AppSettings.kt, NativeWindow.kt, Settings.kt, StreamActivity.kt: persistente Profil-
+und Schalterwahl, Übermittlung an den nativen Streamstart.
+Diagnostics.kt: nativen Profiling-Report im bestehenden Export ergänzen.
+tools/framegen/synthetic.js: Performance+, alle Shaderkombinationen, Refinement-
+Ablation, tatsächlicher separater Zweipass-Verfeinerungspfad.
+.github/workflows/android-build.yml: Optimierungsbranch automatisch prüfen.
+
+Die ursprünglichen Shader match.frag, median.frag und warp.frag bleiben unverändert.
+Es werden keine neuen Bibliotheken oder herstellerspezifischen Technologien benötigt.
+Der bisherige Branch feat/android-adaptive-frame-generation bleibt als gesicherte
+Qualitätsreferenz bestehen; main wurde nicht verändert.
+
+10. Abschließender Buildnachweis
+
+Implementierungscommit: 2a03d62710db03ee0691fa8de3a13863c1aef551
+Erfolgreicher vollständiger Android-Lauf:
+https://github.com/neocromicon/couchjet/actions/runs/47011941317
+
+Bestanden: Medien-Unit-Tests, Android-Clippy, produktive Shader-Tests, Kotlin-
+Kompilierung, testDebugUnitTest und assembleRelease. Ein vorheriger Lauf fand eine
+fehlende Kotlin-Variable beim Diagnoseexport; diese wurde korrigiert und der
+vollständige Build erfolgreich wiederholt. Es wird kein Hardware-FPS-Nachweis aus
+diesem Build abgeleitet. Die Ausführung der nativen GPU-Queries auf Mali bleibt
+Bestandteil des nächsten Smartphone-Tests.
+
+Ein anschließender reiner Dokumentationscommit enthält diesen Bericht und ändert
+den getesteten Implementierungsstand nicht. Die lokalen Ergebnisse umfassen APK,
+Bericht, ungerundete Shader-Messwerte und einen Patch relativ zur gesicherten Basis.
