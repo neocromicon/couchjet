@@ -12,6 +12,9 @@ object NativeWindow {
     external fun smootherMotion(on: Boolean)
     /** Quality settings are snapshotted for the next stream; IDs are stable enum IDs. */
     external fun frameGenerationQuality(profile: Int, features: Int, debug: Int, consistency: Float, residual: Float)
+    external fun frameGenerationAutoLoad(on: Boolean)
+    external fun frameGenerationProfiling(on: Boolean)
+    external fun frameGenerationReport(): String
     /** Releases a window that never reached EngineStream.start. */
     external fun release(window: Long)
 }

@@ -365,6 +365,8 @@ private fun SettingsContent(byController: Boolean) {
 private fun FrameGenerationSettings(settings: AppSettings) {
     var profile by remember { mutableStateOf(settings.frameGenerationQuality) }
     var advanced by remember { mutableStateOf(false) }
+    var autoLoad by remember { mutableStateOf(settings.frameGenerationAutoLoad) }
+    var profiling by remember { mutableStateOf(settings.frameGenerationProfiling) }
     var features by remember { mutableIntStateOf(settings.frameGenerationFeatures) }
     var debug by remember { mutableStateOf(settings.frameGenerationDebug) }
     var consistency by remember { mutableStateOf(settings.frameGenerationConsistency) }
@@ -375,6 +377,10 @@ private fun FrameGenerationSettings(settings: AppSettings) {
             profile = q
             settings.frameGenerationQuality = q
         }
+    }
+    if (profile == FrameGenerationQuality.PerformancePlus) Toggle("Adaptive processing load", autoLoad, supporting = "Reduces optional refinement under load. Applies next stream.") { autoLoad=it; settings.frameGenerationAutoLoad=it }
+    Toggle("GPU performance diagnostics", profiling, supporting = "Separate from debug views. Applies next stream. Export with Report a problem.") {
+        profiling=it; settings.frameGenerationProfiling=it
     }
     if (profile != FrameGenerationQuality.Original) {
         Toggle("Advanced frame generation", advanced) { advanced = it }

@@ -12,6 +12,8 @@
 //! missing.
 
 use std::collections::VecDeque;
+#[path="profiling.rs"] mod profiling;
+use profiling::Profiler;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 
@@ -138,6 +140,8 @@ unsafe extern "C" {
 #[link(name = "GLESv3")]
 unsafe extern "C" {
     fn glGetError() -> u32;
+    fn glGetString(name:u32)->*const u8;
+    fn glGetIntegerv(name:u32,value:*mut i32);
     fn glDisable(capability: u32);
     fn glPixelStorei(name: u32, value: i32);
     fn glViewport(x: i32, y: i32, width: i32, height: i32);
@@ -246,25 +250,30 @@ impl Quality {
     fn new(config: Config, sizes: motion::Sizes) -> Result<Self, String> {
         let marker = "// quality.glsl is inserted here by the host.";
         let analysis = ANALYZE.replace(marker, QUALITY_COMMON);
-        let reconstruction = ADAPTIVE.replace(marker, QUALITY_COMMON);
-        let defines = match config.profile {
+        let reconstruction = (if config.profile==4 {include_str!("shaders/mobile.frag")} else {ADAPTIVE}).replace(marker, QUALITY_COMMON);
+        let mut defines = String::from(match config.profile {
             1 => "#define PERFORMANCE\n",
             3 => "#define QUALITY\n",
+            4 => "#define PERFORMANCE\n",
             _ => "",
-        };
+        });
+        for (bit,name) in [(1,"NO_OCCLUSION"),(2,"NO_CONFIDENCE"),(4,"NO_EDGE"),(8,"NO_ADAPTIVE")] {
+            if !config.enabled(bit) {defines.push_str(&format!("#define {name}\n"));}
+        }
+        if config.features&3==0 {defines.push_str("#define NO_MASK\n");}
         let size = config.analysis_size(sizes.luma[0], sizes.flow[0]);
         Ok(Self {
             config,
             analyze: Program::new(
                 "analyze.frag",
-                defines,
+                &defines,
                 &analysis,
                 &[c"flow", c"luma_earlier", c"luma_later", c"history"],
             )?,
             filter: Program::new(
                 "filter.frag",
-                defines,
-                include_str!("shaders/filter.frag"),
+                &defines,
+                if config.profile==4 {include_str!("shaders/mobile_filter.frag")} else {include_str!("shaders/filter.frag")},
                 &[
                     c"flow",
                     c"luma_earlier",
@@ -275,7 +284,7 @@ impl Quality {
             )?,
             reconstruct: Program::new(
                 "adaptive.frag",
-                defines,
+                &defines,
                 &reconstruction,
                 &[
                     c"earlier",
@@ -498,6 +507,7 @@ pub(super) struct Held {
     serial: u64,
     /// Declared last: the texture and the EGL image go first (in `drop`), the buffer after.
     _image: Image,
+    profiler:std::rc::Rc<Profiler>,
 }
 
 impl Drop for Held {
@@ -505,11 +515,13 @@ impl Drop for Held {
         // SAFETY: on the thread whose context made the texture (a `Held` is not `Send`).
         // Whatever was drawn from the buffer is finished before it goes back to the decoder;
         // the image is destroyed before the `AImage` it was made from.
+        let start=self.profiler.stamp();
         unsafe {
             glFinish();
             glDeleteTextures(1, &self.texture);
             eglDestroyImageKHR(self.display, self.egl_image);
         }
+        self.profiler.cpu(2,start);
     }
 }
 
@@ -535,6 +547,9 @@ pub(super) struct Gl {
     flow: [Target; LEVELS],
     smooth: Target,
     quality: Option<Quality>,
+    profiler: std::rc::Rc<Profiler>,
+    load:crate::frame_quality::Load,
+    auto_load:bool,
     readback: Vec<u8>,
     serial: u64,
     /// A pass failed: no more generated frames from this context.
@@ -694,7 +709,7 @@ impl Gl {
         let pair = [c"earlier", c"later", c"coarse"];
         let coarse = format!("#define RADIUS {}\n", motion::COARSE_RADIUS);
         let config = frame_quality::current();
-        let quality = if config.profile == 0 {
+        let quality = if config.profile == 0 || config.features == 0 {
             None
         } else {
             match Quality::new(config, sizes) {
@@ -771,6 +786,9 @@ impl Gl {
             flow,
             smooth,
             quality,
+            profiler:std::rc::Rc::new(Profiler::new()),
+            load:crate::frame_quality::Load::default(),
+            auto_load:crate::frame_quality::auto_load(),
             readback: Vec::new(),
             serial: 0,
             broken: false,
@@ -905,6 +923,7 @@ impl Gl {
             pts_us,
             serial: self.serial,
             _image: image,
+            profiler:std::rc::Rc::clone(&self.profiler),
         })
     }
 
@@ -957,6 +976,7 @@ impl Gl {
         self.readback.resize(packed * down, 0);
         // SAFETY: the target just drawn is the framebuffer bound; the buffer holds its
         // width x height RGBA pixels, rows packed without padding (`GL_PACK_ALIGNMENT` 1).
+        let start=self.profiler.stamp();
         let read = unsafe {
             glReadPixels(
                 0,
@@ -969,6 +989,7 @@ impl Gl {
             );
             glGetError()
         };
+        self.profiler.cpu(1,start);
         if read != 0 {
             self.complain("reading back the detector's samples failed", read.into());
             detector.reset();
@@ -1026,12 +1047,17 @@ impl Gl {
         if !self.able(later) || earlier.layout != later.layout {
             return false;
         }
+        let adaptive_start=self.auto_load.then(std::time::Instant::now);
+        let wall=self.profiler.stamp();
+        self.profiler.begin(0);
         let kept = self
             .level_of
             .iter()
             .position(|serial| *serial == later.serial);
         let before = self.levels_of(earlier, kept);
         let after = self.levels_of(later, Some(before));
+        self.profiler.end();
+        self.profiler.begin(1);
         // Coarsest first; each level starts from the vectors of the one above.
         for level in (0..LEVELS).rev() {
             let program = &self.matches[level];
@@ -1046,14 +1072,18 @@ impl Gl {
             }
             self.draw(Some(&self.flow[level]));
         }
+        self.profiler.end();
         if self.quality.is_some() {
             self.enhanced(earlier, later, before, after);
         } else {
+            self.profiler.begin(2);
             self.median.select();
             self.median.set(c"flip", &[0.0]);
             bind(0, GL_TEXTURE_2D, self.flow[0].texture);
             self.draw(Some(&self.smooth));
 
+            self.profiler.end();
+            self.profiler.begin(4);
             self.reading(&self.warp, later, true);
             let (w, h) = self.sizes.luma[0];
             self.warp.set(c"cell", &[1.0 / w as f32, 1.0 / h as f32]);
@@ -1064,6 +1094,8 @@ impl Gl {
             bind(4, GL_TEXTURE_2D, self.levels[after][0].texture);
             self.draw(None);
         }
+        self.profiler.end();
+        let finish=self.profiler.stamp();
         // SAFETY: the context is current.
         let error = unsafe {
             glFinish();
@@ -1083,6 +1115,10 @@ impl Gl {
                 self.complain("making a frame failed, no more are made", error.into());
             }
         }
+        if let Some(start)=adaptive_start{self.load.update(start.elapsed().as_secs_f64()*1000.0);}
+        self.profiler.cpu(0,finish);
+        self.profiler.cpu(4,wall);
+        self.profiler.frame();
         error == 0
     }
 
@@ -1104,10 +1140,12 @@ impl Gl {
             0.0,
         ];
         let started = std::time::Instant::now();
+        self.profiler.begin(2);
         q.filter.select();
         q.filter.set(c"flip", &[0.0]);
         q.filter.set(c"cell", &cell);
         q.filter.set(c"options", &q.options());
+        q.filter.set(c"refine_enabled", &[if self.auto_load&&self.load.reduced(){0.0}else{1.0}]);
         q.filter.set(c"crop", &later.crop);
         q.filter.set(c"bounds", &later.bounds);
         bind(0, GL_TEXTURE_2D, self.flow[0].texture);
@@ -1116,6 +1154,9 @@ impl Gl {
         bind(3, GL_TEXTURE_EXTERNAL_OES, earlier.texture);
         bind(4, GL_TEXTURE_EXTERNAL_OES, later.texture);
         self.draw(Some(&self.smooth));
+        self.profiler.end();
+        if q.config.features&3!=0 || q.config.debug!=0 {
+        self.profiler.begin(3);
         q.analyze.select();
         q.analyze.set(c"flip", &[0.0]);
         q.analyze.set(c"cell", &cell);
@@ -1126,6 +1167,7 @@ impl Gl {
         bind(2, GL_TEXTURE_2D, self.levels[after][0].texture);
         bind(3, GL_TEXTURE_2D, q.masks[1 - q.next].texture);
         self.draw(Some(&q.masks[q.next]));
+        self.profiler.end();
         if q.config.debug != 0 && q.debug_age.is_multiple_of(120) {
             // Explicit debug mode only: read source-space masks at low frequency.
             // Includes queue wait; not an isolated GPU timer for this pass.
@@ -1159,6 +1201,8 @@ impl Gl {
                 started.elapsed().as_secs_f64() * 1000.0
             ));
         }
+        }
+        self.profiler.begin(4);
         self.reading(&q.reconstruct, later, true);
         q.reconstruct.set(c"cell", &cell);
         q.reconstruct.set(
@@ -1175,6 +1219,7 @@ impl Gl {
         bind(4, GL_TEXTURE_2D, self.levels[after][0].texture);
         bind(5, GL_TEXTURE_2D, q.masks[q.next].texture);
         self.draw(None);
+        self.profiler.end();
         if q.config.debug != 0 && q.debug_age.is_multiple_of(120) {
             // Sample the actual reconstruction decision, including RGB conflicts,
             // on the detector's reusable target. Never executed in normal play.
@@ -1208,6 +1253,7 @@ impl Gl {
     /// Hands the back buffer to the compositor, to be shown at `at` (seconds on
     /// `CLOCK_MONOTONIC`) where the device takes a time. False when the window refused it.
     pub(super) fn swap(&mut self, at: f64) -> bool {
+        let start=self.profiler.stamp();
         let (display, surface) = (self.egl.display, self.egl.surface);
         // SAFETY: this context's display and surface, current on this thread; the function
         // pointers were looked up for this display's extension.
@@ -1231,6 +1277,7 @@ impl Gl {
                 eglGetError()
             }
         };
+        self.profiler.cpu(3,start);
         if error != 0 {
             self.swap_failures += 1;
             self.complain("the window would not take a frame", error.into());
@@ -1272,6 +1319,9 @@ impl Gl {
     }
 
     /// The display's refresh rate, asked of the compositor now and then.
+    pub(super) fn planning_stamp(&self)->Option<std::time::Instant>{self.profiler.stamp()}
+    pub(super) fn planning_done(&self,start:Option<std::time::Instant>){self.profiler.cpu(5,start);}
+
     pub(super) fn refresh_hz(&mut self) -> f64 {
         if self.refresh_age == 0
             && let Some(times) = self.frame_times

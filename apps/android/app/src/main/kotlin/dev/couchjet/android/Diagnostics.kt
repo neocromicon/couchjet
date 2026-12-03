@@ -197,7 +197,7 @@ object Diagnostics {
         )
         val report = withContext(Dispatchers.IO) {
             text(log, device, LastCrash.section(context),
-                Library.savedSecrets(context) + listOfNotNull(Pairing.accountId(context), Pairing.onlineId(context)))
+                Library.savedSecrets(context) + listOfNotNull(Pairing.accountId(context), Pairing.onlineId(context))) + "\n\nFrame generation profiling\n" + gpu
         }
         context.getSystemService(ClipboardManager::class.java)
             .setPrimaryClip(ClipData.newPlainText("Couchjet report", report))

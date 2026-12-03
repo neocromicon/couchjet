@@ -48,9 +48,16 @@ try {
     function read(to) {gl.bindFramebuffer(gl.FRAMEBUFFER,to.f);const out=new Uint8Array(to.w*to.h*4);gl.readPixels(0,0,to.w,to.h,gl.RGBA,gl.UNSIGNED_BYTE,out);return out;}
     const shaders={luma:program('luma.frag'),half:program('half.frag'),median:program('median.frag'),original:program('warp.frag'),
         match:[program('match.frag','#define CROSS\n#define REFINE\n'),program('match.frag','#define RADIUS 1\n#define REFINE\n'),program('match.frag','#define RADIUS 3\n')]};
-    const analyze=[1,2,3].map(p=>program('analyze.frag',p===1?'#define PERFORMANCE\n':p===3?'#define QUALITY\n':''));
-    const adaptive=[1,2,3].map(p=>program('adaptive.frag',p===1?'#define PERFORMANCE\n':p===3?'#define QUALITY\n':''));
-    const filters=[1,2,3].map(p=>program('filter.frag',p===1?'#define PERFORMANCE\n':''));
+    const analyze=[1,2,3,4].map(p=>program('analyze.frag',p===4?'#define PERFORMANCE\n':p===1?'#define PERFORMANCE\n':p===3?'#define QUALITY\n':''));
+    const adaptive=[1,2,3,4].map(p=>program(p===4?'mobile.frag':'adaptive.frag',p===4?'#define PERFORMANCE\n':p===1?'#define PERFORMANCE\n':p===3?'#define QUALITY\n':''));
+    const filters=[1,2,3,4].map(p=>program(p===4?'mobile_filter.frag':'filter.frag',p===4?'#define PERFORMANCE\n':p===1?'#define PERFORMANCE\n':''));
+    // All production compile-time feature combinations must compile and link.
+    for(let p=1;p<=4;p++)for(let mask=1;mask<16;mask++) {
+      let defines=(p===1||p===4)?'#define PERFORMANCE\n':p===3?'#define QUALITY\n':'';
+      for(const [bit,name] of [[1,'NO_OCCLUSION'],[2,'NO_CONFIDENCE'],[4,'NO_EDGE'],[8,'NO_ADAPTIVE']])if(!(mask&bit))defines+='#define '+name+'\n';
+      if(!(mask&3))defines+='#define NO_MASK\n';
+      program('analyze.frag',defines);program(p===4?'mobile_filter.frag':'filter.frag',defines);program(p===4?'mobile.frag':'adaptive.frag',defines);
+    }
     const crop=[0,0,1,1],bounds=[0.5/W,0.5/H,1-0.5/W,1-0.5/H],cell=[4/W,4/H];
     function pyramid(frame) {
         const result=[];
@@ -94,14 +101,14 @@ try {
         const eb=scene(kind,0),lb=scene(kind,1),gt=scene(kind,.5);
         const e=texture(W,H,eb),l=texture(W,H,lb),ep=pyramid(e),lp=pyramid(l),flow=flows(ep,lp);
         const smooth=texture(flow.w,flow.h);draw(shaders.median,smooth,[['flow',flow]]);
-        const out=texture(W,H);const common={cell,crop,bounds,pixel:[1/W,1/H],tuning:[1.5,31/255,0,0],options:[1,1,1,1],debug_view:[0]};
+        const out=texture(W,H);const common={cell,crop,bounds,pixel:[1/W,1/H],tuning:[1.5,31/255,0,0],options:[1,1,1,1],debug_view:[0],refine_enabled:[1]};
         draw(shaders.original,out,[['earlier',e],['later',l],['flow',smooth],['luma_earlier',ep[0]],['luma_later',lp[0]]],common);
         const original=read(out);
         const filtered=texture(flow.w,flow.h,null,false);
         const row={scene:kind,duplicate_mae:mae(lb,gt),original_mae:mae(original,gt),profiles:[]};
-        for(let p=1;p<=3;p++) {
+        for(let p=1;p<=4;p++) {
             draw(filters[p-1],filtered,[['flow',flow],['luma_earlier',ep[0]],['luma_later',lp[0]],['earlier',e],['later',l]],common);
-            const dims=p===1?[flow.w,flow.h]:p===2?[W/8,H/8]:[W/4,H/4];
+            const dims=(p===1||p===4)?[flow.w,flow.h]:p===2?[W/8,H/8]:[W/4,H/4];
             const masks=texture(...dims),history=texture(...dims);
             const ai=[['flow',filtered],['luma_earlier',ep[0]],['luma_later',lp[0]],['history',history]];
             draw(analyze[p-1],masks,ai,common);
@@ -109,10 +116,17 @@ try {
             draw(adaptive[p-1],out,inputs,common);const made=read(out);
             check(made.every((v,i)=>i%4!==3||v===255),kind+' alpha');
             if(kind==='static')check(mae(made,gt)<1,'static preservation profile '+p);
-            if(kind==='pan')check(mae(made,gt)<row.duplicate_mae,'pan must improve over duplication profile '+p);
-            if(['pan','lines','grid','repetition','overlap','reveal'].includes(kind))check(mae(made,gt)<row.original_mae*1.01,'regression against Original: '+kind+' '+p);
+            if(kind==='pan'&&p<4)check(mae(made,gt)<row.duplicate_mae,'pan must improve over duplication profile '+p);
+            if(p<4&&['pan','lines','grid','repetition','overlap','reveal'].includes(kind))check(mae(made,gt)<row.original_mae*1.01,'regression against Original: '+kind+' '+p);
             if(kind!=='static'&&kind!=='cut'&&kind!=='reverse')check(mae(made,lb)>.1,'generated image must differ from duplicate '+kind+' '+p);
             row.profiles.push({profile:p,mae:mae(made,gt),difference_from_duplicate:mae(made,lb)});
+            if(p===4) {
+                draw(filters[p-1],filtered,[['flow',flow],['luma_earlier',ep[0]],['luma_later',lp[0]],['earlier',e],['later',l]],{...common,refine_enabled:[0]});
+                draw(analyze[p-1],masks,ai,common); draw(adaptive[p-1],out,inputs,common);
+                row.profiles[row.profiles.length-1].without_refinement_mae=mae(read(out),gt);
+                draw(filters[p-1],filtered,[['flow',flow],['luma_earlier',ep[0]],['luma_later',lp[0]],['earlier',e],['later',l]],common);
+                draw(analyze[p-1],masks,ai,common);
+            }
             // Compile/run every debug view and every independent feature ablation.
             for(let d=1;d<=5;d++)draw(adaptive[p-1],out,inputs,{...common,debug_view:[d]});
             for(let bit=0;bit<4;bit++) {

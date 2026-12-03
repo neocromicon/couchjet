@@ -35,14 +35,20 @@ float patchError(vec2 v, bool forward) {
 vec2 selectVector(bool forward) {
     vec2 grid = vec2(textureSize(flow,0));
     vec2 values[9]; float weights[9];
+#ifndef NO_EDGE
     float guide = forward ? texture(luma_earlier,uv).r : texture(luma_later,uv).r;
+#endif
     int n=0;
     for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++) {
         vec2 q=uv+vec2(float(i),float(j))/grid;
         vec4 v=(texture(flow,q)*255.0-FLOW_ZERO)/FLOW_SCALE;
         values[n]=forward?v.xy:v.zw;
+#ifndef NO_EDGE
         float g=forward?texture(luma_earlier,q).r:texture(luma_later,q).r;
         weights[n]=options.z>0.5?exp(-abs(g-guide)*32.0):1.0;
+#else
+        weights[n]=1.0;
+#endif
         n++;
     }
     vec2 best=values[4];float least=1e9;

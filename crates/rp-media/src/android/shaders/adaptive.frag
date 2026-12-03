@@ -34,13 +34,25 @@ void main() {
 #endif
     vec3 ce = texture(earlier, inside(e)).rgb;
     vec3 cl = texture(later, inside(l)).rgb;
+#ifndef NO_MASK
     float re = texture(masks, e).r * inFrame(e);
     float rl = texture(masks, l).g * inFrame(l);
+#else
+    float re=1.0,rl=1.0;
+#endif
     // Full-resolution RGB catches chromatic and sub-luma-pixel boundaries.
+#ifndef NO_CONFIDENCE
     float photo = max(max(abs(ce.r-cl.r), abs(ce.g-cl.g)), abs(ce.b-cl.b));
     float agreement = options.y > 0.5 ? ramp(photo, tuning.y) : 1.0;
+#else
+    float agreement=1.0;
+#endif
     if (options.x > 0.5) agreement *= ramp(length(f+b), tuning.x);
-    float edge = texture(masks, l).a;
+#ifndef NO_MASK
+    float edge = texture(masks,l).a;
+#else
+    float edge=0.0;
+#endif
 #ifndef PERFORMANCE
     if (options.z > 0.5) {
         vec3 dx = texture(later, inside(l + vec2(pixel.x,0.0))).rgb - texture(later, inside(l - vec2(pixel.x,0.0))).rgb;
@@ -56,6 +68,7 @@ void main() {
     float fallback = 1.0 - smoothstep(0.15, 0.65, confidence * agreement);
     float fallbackApplied = 0.0;
     vec3 made = pair;
+#ifndef NO_ADAPTIVE
     if (options.w > 0.5) {
         // Occlusions use the trusted one-sided warp; contradictory colors choose
         // a donor rather than average two edges into a translucent fence.
@@ -72,6 +85,7 @@ void main() {
         // Ablation of adaptive selection: reliability still modulates two-sided warp.
         made = mix(0.5 * (ce + cl), pair, smoothstep(0.0, 0.5, re + rl));
     }
+#endif
     if (debug_view == 1.0) made = vec3(0.5 + f / 64.0, 0.5);
     if (debug_view == 2.0) made = vec3(re, rl, agreement);
     if (debug_view == 3.0) made = vec3(edge);

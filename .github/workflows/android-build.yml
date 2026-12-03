@@ -3,7 +3,7 @@ name: Build Couchjet Android
 on:
   workflow_dispatch:
   push:
-    branches: [feat/android-adaptive-frame-generation]
+    branches: [feat/android-adaptive-frame-generation, perf/android-framegen-mobile]
   pull_request:
     paths:
       - 'apps/android/**'

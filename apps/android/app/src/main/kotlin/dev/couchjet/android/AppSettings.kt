@@ -44,6 +44,7 @@ enum class FrameGenerationQuality(val id: Int, val title: String, val detail: St
     Original(0, "Original", "Reference algorithm"),
     Performance(1, "Performance", "Small reliability map; lowest additional cost"),
     Balanced(2, "Balanced", "Denser reliability map and fine edge detection"),
+    PerformancePlus(4, "Performance+", "Mobile luma search and low-bandwidth reconstruction"),
     Quality(3, "Quality", "Finest reliability map and refined inverse warping"),
 }
 
@@ -83,6 +84,14 @@ class AppSettings(private val prefs: SharedPreferences, private val tv: Boolean 
         set(v) = prefs.edit().putString("framegen.quality", v.name).apply()
 
     /** Bit mask: disocclusion, confidence, edges, adaptive reconstruction. */
+    var frameGenerationAutoLoad: Boolean
+        get() = prefs.getBoolean("framegen.autoLoad", false)
+        set(v) = prefs.edit().putBoolean("framegen.autoLoad", v).apply()
+
+    var frameGenerationProfiling: Boolean
+        get() = prefs.getBoolean("framegen.profiling", false)
+        set(v) = prefs.edit().putBoolean("framegen.profiling", v).apply()
+
     var frameGenerationFeatures: Int
         get() = prefs.getInt("framegen.features", 15) and 15
         set(v) = prefs.edit().putInt("framegen.features", v and 15).apply()

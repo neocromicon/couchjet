@@ -15,10 +15,15 @@ float reliability(vec2 p, bool forward, out float occlusion) {
     vec2 q = p + v * cell;
     // Transport the inverse vector to the correspondence, rather than adding
     // the two directions at the same image coordinate as Original does.
+#ifndef NO_OCCLUSION
     vec2 inverse = guided(q, !forward);
     float fb = length(v + inverse);
     float visible = inFrame(q) * ramp(fb, tuning.x + 0.05 * length(v));
     occlusion = 1.0 - visible;
+#else
+    float visible=1.0; occlusion=0.0;
+#endif
+#ifndef NO_CONFIDENCE
     float a = forward ? texture(luma_earlier, p).r : texture(luma_later, p).r;
     float b = forward ? texture(luma_later, q).r : texture(luma_earlier, q).r;
     float confidence = ramp(abs(a - b), tuning.y);
@@ -38,6 +43,9 @@ float reliability(vec2 p, bool forward, out float occlusion) {
         vec2 neighbor = guided(p + vec2(cell.x * 4.0, 0.0), forward);
         confidence *= mix(0.6, 1.0, ramp(length(v - neighbor), tuning.x * 2.0));
     } else { confidence = 1.0; }
+ #else
+    float confidence=1.0;
+#endif
     return confidence * (options.x > 0.5 ? visible : 1.0);
 }
 
@@ -53,8 +61,13 @@ void main() {
         f = min(f, mix(f, hf, 0.25));
         b = min(b, mix(b, hb, 0.25));
     }
+#ifndef NO_EDGE
     vec2 dx = vec2(cell.x, 0.0), dy = vec2(0.0, cell.y);
     float edge = length(vec2(texture(luma_later, uv + dx).r - texture(luma_later, uv - dx).r,
                              texture(luma_later, uv + dy).r - texture(luma_later, uv - dy).r));
-    mask = vec4(f, b, max(of, ob), smoothstep(0.02, 0.2, edge));
+    float edgeMask=smoothstep(0.02,0.2,edge);
+#else
+    float edgeMask=0.0;
+#endif
+    mask = vec4(f,b,max(of,ob),edgeMask);
 }
