@@ -1,0 +1,46 @@
+Couchjet Runde 3 – konkreter Test auf dem Pixel 7 Pro
+
+Installation und Daten
+Wenn noch eine APK mit dem früheren temporären Schlüssel installiert ist, ist für den Wechsel auf den neuen permanenten Schlüssel eine letzte Deinstallation nötig. Dabei gehen die alten lokalen App-Daten verloren. Nach Installation dieser Runde PS5/Account und die gewünschten Einstellungen einmal einrichten. Danach künftige höher versionierte APKs aus dem neuen Signaturpfad über die installierte App aktualisieren; nicht mehr vorher löschen. Der endgültige Signierer und die Version stehen im Implementierungsbericht.
+
+Vergleichsbedingungen
+Pixel 7 Pro, 1080p/H.265, HDR aus, Eingang 30 FPS, gleiche Bitrate und möglichst gleiche reproduzierbare Kamerafahrt verwenden. Smooth motion/30->60 wie bisher einschalten. Alle vier Qualitätsverbesserungen einschalten. Adaptive processing load und Debugansichten für den ersten Vergleich ausschalten. Displayeinstellung, Helligkeit, Ladekabel, Akkuzustand und Temperatur möglichst konstant halten. Jede Konfiguration in einem neuen Stream starten, weil die Schalter beim Streamstart übernommen werden.
+
+Matrix: erst einzeln, dann kombiniert
+A: Profil Original; Experimental GPU fences aus; GPU detector reduction aus; Fused mobile refinement aus. Referenz dieser APK.
+B: Performance+; alle drei Experimente aus. Qualitätsreferenz des bisherigen Performance+.
+C: Wie B, ausschließlich Experimental GPU fences an.
+D: Wie B, ausschließlich GPU detector reduction an.
+E: Wie B, Fences und Detector reduction an.
+F: Wie beste Variante B–E, zusätzlich Fused mobile refinement an.
+Optional: Performance statt Performance+ als bisherige bessere Qualitäts-, aber langsamere Referenz.
+
+Invasive stage timing bleibt für ALLE FPS-Vergleiche aus. Die Fusion darf erst nach Sichtvergleich als bevorzugte Variante gewählt werden. Kein Schritt erfordert niedrigere Streamauflösung oder das Abschalten der bisherigen Verfeinerung.
+
+Kurze Diagnose je Variante
+Nach kurzer Aufwärmphase 60 Sekunden dieselbe Szene/Bewegung laufen lassen und den eingebauten Diagnosebericht exportieren. GPU-Profiling darf für einen getrennten Diagnoselauf eingeschaltet werden; dazu Invasive stage timing weiterhin aus lassen. Wegen der dünnen Stichprobe können kurze Intervalle noch keine gültigen GPU-Werte haben. Danach denselben Vergleich ohne GPU-Profiling wiederholen.
+
+Notieren/exportieren:
+- tatsächlich verwendetes Profil, Features, Schwellen und Pipeline-Schalter aus dem erhaltenen Konfigurationsblock;
+- fps_net, fps_generated, fps_presented einschließlich Messdauer;
+- Lifecycle planned, terminal, pending und planned_balance_ok; letzter Wert muss true sein;
+- reader_superseded, not_started_overload/cadence/cut/still und alle terminalen Zwischenbildgründe;
+- compute_submitted gegenüber computed; letzterer Wert ist im Fence-Pfad nur beobachteter Abschluss;
+- erfolgreiche EGL-Originale/Zwischenbilder gegenüber Compositor presented_real/presented_generated;
+- actual_display_gap_ms und actual_minus_requested_ms mit Median/p90/p95/Maximum;
+- GPU valid/invalid/pending/dropped/disjoint und gültige Stufenwerte;
+- Buffer-/Fence-Fehler, Kontext-/Surface-Neustarts und subjektive Eingabeverzögerung.
+
+Bei 60 FPS sollen tatsächliche Bildabstände überwiegend etwa 16,67 ms betragen. Häufige 33,33-ms-Abstände zeigen fehlende Zwischenpräsentationen. Unter 120 Hz kann ein 60-FPS-Strom jeden zweiten Refresh verwenden. fps_presented allein ist bei Android nur ein EGL-Nachweis. Ist der Compositor unavailable, kann dieser Build die tatsächliche Displaygleichmäßigkeit nicht allein belegen; dann ergänzend externe Aufnahme bzw. Perfetto/SurfaceFlinger-Messung verwenden.
+
+Wenn alle GPU-Timer ungültig bleiben
+Einen SEPARATEN kurzen Diagnoselauf mit Profiling und Invasive stage timing einschalten, zuerst im synchronen Referenzpfad. Danach beide wieder ausschalten. Die INVASIVE_cpu_completed_ms dienen nur zur groben Stufenlokalisierung. Die dabei angezeigten FPS nicht mit den normalen Varianten vergleichen. Auch diese Zeiten sind keine reinen GPU-Timerwerte.
+
+Qualität
+Kamerafahrten über Zäune/Gitter und dünne Linien, repetitive Texturen, bewegte überlappende Objekte und neu sichtbar werdende Bereiche vergleichen. Auf Flimmern, Doppelkonturen, Texturverwechslung und Disocclusion-Artefakte achten. B und F besonders vergleichen: Fusion spart theoretisch einen kleinen Pass, hat aber einen leicht anderen synthetischen Fehlerwert.
+
+Dauerlauf und Ressourcen
+Erst mit der besten stabilen Variante 10–15 Minuten laufen lassen, ohne Profiling und invasive Messung. Frühe/späte FPS und sichtbare Gleichmäßigkeit vergleichen. Danach mehrere Male Stream stoppen/starten, App kurz in den Hintergrund und wieder zurück, Surface/Orientierung neu anlegen soweit die App es zulässt. Auf schwarzen Bildschirm, Absturz, festhängenden Decoder, zunehmenden Speicherverbrauch und wachsende Latenz achten. Bei Problemen Fences ausschalten und den synchronen Pfad gegentesten. Die neuen Experimente sind nicht als thermisch oder bezüglich Kontextverlust auf diesem Gerät validiert.
+
+Zukünftiges Update mit Datenprüfung
+Mit einer folgenden höher versionierten APK aus demselben dauerhaften Signaturpfad ein reguläres Update ausführen. Vorher und nachher gespeicherte Konsole, PS5-Verbindung ohne Neuregistrierung, manuelle Account-ID, Bild-/FrameGen-Einstellungen und Controller-Zuordnung vergleichen. Keine privaten Registrierungsschlüssel in einen Bericht kopieren. Signaturgleichheit und Versionserhöhung sind automatisiert geprüft; die reale Datenkontinuität bleibt dieser Gerätetest.

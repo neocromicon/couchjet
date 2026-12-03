@@ -1,0 +1,29 @@
+Couchjet – permanente Signatur und künftige Updates
+
+Die einmalige Einrichtung ist abgeschlossen. Es ist kein manueller Secret-Upload erforderlich. Private Werte wurden nicht im Chat oder Repository veröffentlicht.
+
+Repository: neocromicon/couchjet
+Application-ID: dev.couchjet.android
+Öffentliches Signierzertifikat, SHA-256:
+e59c399599c2109a48984ba66b1b1b0d5cf9c43bf44ada8533b6837c747e3cc6
+
+Vorhandene GitHub Actions Repository-Secrets:
+ANDROID_KEYSTORE_BASE64
+ANDROID_KEYSTORE_PASSWORD
+ANDROID_KEY_ALIAS
+ANDROID_KEY_PASSWORD
+
+Diese vier Werte bilden den permanenten Fork-Schlüssel. Nicht für jede Runde neu erzeugen oder durch einen anderen Testschlüssel ersetzen. Die Workflows prüfen den öffentlichen Fingerabdruck vor dem Build und erneut an der fertigen APK. Fehlende Werte führen zum Abbruch. Lokale temporäre Dateien der einmaligen Einrichtung wurden entfernt; Actions entfernt die jeweils entpackte temporäre Keystore-Datei nach Nutzung.
+
+Nächste Builds
+Neue Android-Branches vom fertigen perf/android-pipeline-round3 abzweigen. Alternativ alle Änderungen an .github/workflows/android-build.yml, .github/workflows/release.yml, tools/android und apps/android/release-cert.sha256 in den Zielbranch übernehmen. Nur den frühen Signing-Commit allein zu übernehmen reicht wegen der späteren Zähler-/Berechtigungskorrekturen nicht. main und alte Entwicklungsbranches wurden nicht umgeschrieben. Workflows aus der Zeit vor Runde 3 dürfen keine weiteren installierbaren APKs mit neu erzeugten Schlüsseln liefern.
+
+Beide signierenden Workflows verwenden den Serialisierungsnamen couchjet-android-signing und den einzigen dauerhaften Zähler-Ref android-version-counter. Diesen Ref nicht löschen oder zurücksetzen. Nur vertrauenswürdige Signaturjobs besitzen die ausdrücklich genehmigten contents: write-Rechte. PR-Prüfungen laufen separat mit Leserechten und ohne Signatur-Secrets.
+
+Installation
+Ist eine ältere temporär signierte App installiert, braucht der Wechsel einmalig eine Deinstallation. Deren lokale Daten werden dabei gelöscht. Ein Update mit fremdem Schlüssel kann diese Daten nicht automatisch übernehmen.
+
+Nach Installation der neuen permanent signierten APK: folgende Versionen mit gleichem Zertifikat und höherem VersionCode regulär darüberinstallieren. Dann ist vorheriges Löschen nicht erforderlich und Android behält den App-Datenbereich. PS5-Registrierung, gespeicherte Konsolen, Account-ID, Bild-/FrameGen-Einstellungen und Controller-Zuordnungen sind Teil dieses Bereichs. Der echte Update-/Datenvergleich auf dem Pixel ist noch ausstehend; der automatisierte Signaturvergleich ist im Implementierungsbericht belegt.
+
+Integrierter Updater
+In dieser Runde ist kein neuer Feed veröffentlicht. Die Test-APK prüft keinen Fork-Feed. Für eine spätere Releaseversion ist -Pcouchjet.updateRepo=neocromicon/couchjet vorgesehen. Vor Aktivierung müssen echte Update- und Negativtests auf dem Gerät stattfinden. Der bestehende Updater prüft Herkunft, Größe, Hash, Paket, Version und verfügbare Signiermetadaten; Android verifiziert bei der Installation erneut. Der angepasste Releaseworkflow verwendet für updates.json denselben globalen Android-VersionCode.

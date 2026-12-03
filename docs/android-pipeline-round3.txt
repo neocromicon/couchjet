@@ -1,0 +1,250 @@
+Couchjet – Entwicklungsrunde 3: Implementierung und Prüfung
+Stand: 03.12.2026, Europe/Berlin
+Repository: https://github.com/neocromicon/couchjet
+Entwicklungsbranch: perf/android-pipeline-round3
+Gesicherte Ausgangsbasis: e118a5391db1d26ba45b1b0786779a46228a4947
+
+1. Ergebnis und Aussagegrenzen
+
+Implementiert sind eine korrigierte Timer-Diagnostik, ein quellbildbezogenes Lifecycle-Ledger, getrennte EGL- und Compositor-Zähler, ein separat schaltbarer GLsync-Pfad mit verzögerter Decoderbuffer-Freigabe, eine optionale GPU-Reduktion der Detector-Statistik und eine experimentelle Fusion im Performance+-Vektorfilter. Original und die bisherigen Qualitätsprofile bleiben erhalten. Alle vier neuen Experimente starten ausgeschaltet. Die dauerhafte Fork-Signierung wurde nach der ausdrücklichen Freigabe einmalig eingerichtet.
+
+Die automatisierten Prüfungen bestätigen Kompilierung, Logik und synthetische Bildqualität. Sie bestätigen keine 58–60 FPS auf dem Pixel 7 Pro. Es gab in dieser Runde keinen Zugriff auf das Pixel, keine PS5-Verbindung und keinen Eingabelatenz-, Temperatur- oder Akkutest. Hardwaretreiber, echtes AImageReader-Verhalten und Surface-Neuerstellung müssen anschließend am Gerät geprüft werden. Der synchrone Verarbeitungspfad ist deshalb weiterhin Standard und Referenz.
+
+2. Ursachenanalyse der Ausgangsbasis
+
+Die genannten Pixel-Messungen stammen vom Auftraggeber: Original 58–60 FPS; Performance 40–45 FPS mit Verbesserungen; Performance+ 52,50 FPS mit Profiling, 51,79 FPS Sharpest und 52,22 FPS Balanced ohne Profiling. Unterschiedliche Spielszenen verhindern einen kontrollierten direkten FPS-Vergleich. Die Bitratenänderung von 26,08 auf 21,74 Mbit/s und das Abschalten der Diagnostik zeigten dort keinen relevanten Gewinn. Daraus folgt kein allgemeiner Beweis, dass Bandbreite oder Profiling auf allen Geräten kostenlos sind.
+
+17,94 ms CPU-Wallzeit überschreiten bereits einen 60-Hz-Slot von 16,67 ms. Die enthaltenen 14,31 ms glFinish-Wartezeit umfassen ausstehende GPU-Arbeit; sie sind kein Maß für vollständig vermeidbaren Synchronisationsaufwand. Detector-Readback (2,47 ms), Buffer-Freigabe (0,87 ms) und EGL-Swap (1,09 ms) können ebenfalls GPU-/Treiberwartezeiten enthalten. Diese separat instrumentierten Werte sind nicht bedenkenlos zu einer unabhängigen Gesamtzeit zu addieren.
+
+Bestätigte eigene Diagnosefehler im Ausgangscode:
+- Jeder Disjoint löschte zusätzlich bereits gültig aggregierte GPU-Zeiten.
+- Query-Verfügbarkeit wurde erst nach mindestens drei generierten Frames geprüft. Das verlängerte das relevante Unsicherheitsfenster unnötig.
+- Eine Summe über leere Stufenmittelwerte erschien als 0,000 ms Gesamtzeit.
+- Jede Disjoint-Meldung belegte eine weitere Zeile des 160-Zeilen-Rings; Konfiguration konnte herausfallen.
+- Android befüllte mehrere generische Skip-Felder nicht. Die erzeugten, aber nicht eingereichten Zwischenbilder waren dort unsichtbar.
+- Erfolgreiche eglSwapBuffers-Aufrufe und tatsächliche Displaypräsentation wurden nicht ausreichend getrennt ausgewertet.
+
+GPU-Taktwechsel können Timer-Messungen ungültig machen. Ob die häufigen Disjoints auf genau diesem Mali-Treiber durch DVFS, einen Treiberfehler oder weitere Randbedingungen entstehen, ist nicht nachgewiesen. Die alten Reports erlauben keine belastbare Aufteilung der GPU-Kosten in Matching, Filter und Rekonstruktion.
+
+3. GPU-Timer und erhaltene Konfiguration
+
+GL_EXT_disjoint_timer_query wird nur bei vorhandener Erweiterung, allen erforderlichen Funktionszeigern und positiver Counter-Bit-Anzahl verwendet. Eine dünne Stichprobe startet alle 30 generierten Frames und nur ohne noch ausstehendes Batch. Die Disjoint-Latch wird vor dem Batch gelesen. Sobald die letzte Query verfügbar ist, wird der Disjoint-Zustand für dieses Batch geschlossen und erst dann werden Resultate übernommen. Query-Objekte werden erst nach Ergebnisübernahme/Invalidierung wiederverwendet und beim Abbau gelöscht. Ein ungültiges Batch entfernt keine früher gültigen Werte.
+
+Das entspricht der notwendigen Trennung von Verfügbarkeit und Gültigkeit; ein Disjoint markiert betroffene Zeitmessungen als unzuverlässig. Es gibt keine Garantie, dass der Pixel-Treiber mit dieser geringeren Abfragefrequenz gültige Zeiten liefern wird. Quelle: https://registry.khronos.org/OpenGL/extensions/EXT/EXT_disjoint_timer_query.txt
+
+Der Report enthält kumulative Query-Zahlen für valid, invalid, pending, dropped und disjoint. Pro Stufe werden höchstens die letzten 256 gültigen Werte für Mittelwert, Median, p90, p95 und Maximum gehalten. Leere Stufen heißen ausdrücklich unavailable. GPU-Gesamtzeit bleibt unavailable: Es wird keine unzulässig verschachtelte Gesamtquery geöffnet und keine irreführende Summe unterschiedlich gewichteter Stufenmittelwerte gebildet. CPU-Wallzeit ist eine andere Messgröße.
+
+Die gepinnten Reportabschnitte liegen außerhalb des Ereignisrings: Profil, Feature-Bitmaske, Debugansicht, Konsistenz-/Residualschwellen, effektiver Originalpfad, Adaptive Load, Profiling und alle neuen Pipeline-Schalter. Disjoints werden gezählt statt zeilenweise protokolliert. Die Konfiguration bleibt damit innerhalb des aktuellen GL-Kontexts erhalten. Ein neuer Stream/GL-Kontext beginnt einen neuen Diagnoseabschnitt; es gibt kein unbegrenztes Archiv aller früheren Kontexte.
+
+Als isolierte Alternative gibt es Invasive stage timing. Es synchronisiert vor und nach instrumentierten Stufen und schreibt INVASIVE_cpu_completed_ms. Das sind durch CPU/Uhr/Treiber beeinflusste abgeschlossene Stufenzeiten, keine reinen GPU-Timerwerte. Der Schalter ist standardmäßig aus und wirkt ausschließlich bei zusätzlich eingeschaltetem Profiling. Mit dieser Option gemessene Gameplay-FPS dürfen nicht als normaler Performancevergleich verwendet werden.
+
+4. Frame-Lifecycle und Zählerdefinitionen
+
+Jedes erworbene AImage erhält seine Quell-ID aus dem Media-Zeitstempel in Mikrosekunden. Ersetzte Reader-Bilder erhalten einen eigenen Ereigniseintrag. Der aktuelle Verlauf hält maximal 96 quellbildbezogene Ereignisse; kumulative Grundzähler bleiben davon unabhängig erhalten. Das ist ein begrenzter Diagnoseverlauf und kein vollständiges Videoarchiv.
+
+Erfasste Stufen und Gründe:
+- received_au_calls_process_total: Eingangsaufrufe der Android-Mediasenke, pro Prozess; keine Netzwerkpakete und kein zusätzlicher Decoder-Ausgabezähler.
+- media_submitted_total / media_decoded_total: Codec-Einreichung und dekodierte Ausgabe der aktuellen Senke, einschließlich ihrer vorhandenen Fehler-/Hidden-Zähler.
+- reader_received / reader_acquired / reader_superseded: Reader-Eingang, angenommene Images und vor Verarbeitung ersetzte Images.
+- reader_processed, repeat_detected, still_detected, cut_detected: untersuchte Quellen und Detector-Entscheidungen; diese Kategorien können sich überlappen.
+- eligible_pair / planned: der Pacer hat für dieses Paar eine Interpolation zugelassen und das Ledger eröffnet einen Zwischenbildauftrag.
+- compute_submitted: GL-Befehle erfolgreich eingereicht. computed: synchron abgeschlossen bzw. im asynchronen Pfad durch Fence-Poll als fertig beobachtet. Unbeobachtete, später verworfene GPU-Arbeit wird nicht nachträglich als sicher fertig erfunden.
+- not_started_*: unsupported, source_already_shown, overload, cadence, repeat, no_predecessor, gap_out_of_range, cut, still oder not_due. Ein nicht gestarteter Auftrag ist kein verlorenes dekodiertes Quellbild.
+- compute_failed, scheduler_no_room, slot_expired_ready_at_poll, slot_expired_gpu_pending, egl_generated_failed, hidden_generated, cadence_cancelled und stream_stop: endgültige Gründe für eröffnete Zwischenbildaufträge.
+- egl_real / egl_generated: EGL hat das Original bzw. Zwischenbild angenommen. Das beweist noch keine Sichtbarkeit.
+
+Zu jedem Snapshot gilt planned = terminal + pending. Beim geordneten Abbruch erhalten noch ausstehende Zwischenbilder stream_stop. Doppelte Abschlüsse erhöhen duplicate_terminal_bug statt einen Auftrag mehrfach zu zählen. media_start und media_end halten Eingangs-/Codec-Zähler für den Kontextanfang und das Ende fest. Das Ledger überlebt die bisherigen 300-Quellbild-Zusammenfassungen.
+
+Die Report-Zeitbasen sind ausdrücklich benannt: Lifecycle-Zähler sind seit Beginn dieses GL-Kontexts kumulativ; Prozess-Eingangszähler müssen über ihre Anfangs-/Enddifferenz verglichen werden. GPU-Stufen sind dünne Stichproben, Display-Abstände sind die letzten maximal 256 gültigen Präsentationswerte. Keine dieser Zahlen sollte ohne passenden Nenner als 0,5-Sekunden-FPS interpretiert werden.
+
+fps_net zählt im Kern die empfangenen zusammengesetzten Videoframes im jeweiligen kurzen Statistikintervall. fps_generated zählt zusätzliche, von EGL angenommene Zwischenbilder. fps_presented zählt erfolgreiche Senkenpräsentationen, bei Android also EGL-Einreichungen; vor der ersten Präsentation kann der vorhandene Fallback Decoder-Ausgaben verwenden. Kumulative Codec-Zähler besitzen keinen identischen Start-/Endzeitpunkt wie dieses kurze FPS-Fenster. Noch ausstehende Bilder am Rand erklären zusätzlich Differenzen. Bei 30 Originalbildern plus 22 angenommenen Zwischenbildern ergibt sich ungefähr 52 und keine Pflicht, dass ein Netzwerk-Drop gezählt wird.
+
+dropped umfasst Verluste echter Streambilder/Netzwerkframes. Ein nicht gestartetes oder verlorenes Zwischenbild gehört dort absichtlich nicht hinein. gen_skip und skip_generated_late waren unter Android zuvor nicht angeschlossen. Jetzt befüllt die Android-Senke gen_skip für berechnete/eingereichte, aber nicht erfolgreich an EGL übergebene Generierungen; skip_generated_late zählt die Deadline-Teilmenge, gen_left_out unterdrückte Wiederholungen im gepaceten Pfad. Das neue Ledger erklärt die detaillierten Gründe. Die alten generischen on_glass-/Glass-Latenzfelder bleiben auf Android uninstrumentierte Platzhalter; die neue Compositor-Sektion ist hierfür maßgeblich. Eine künstliche Glass-Latenz von 0 ms wird nicht erzeugt.
+
+framegen_behind ist der bestehende Überlastzustand des Pacers. Er beurteilt durchschnittliche Arbeit im Verhältnis zum Quellbildintervall und ist kein Indikator für jeden verpassten 16,67-ms-Ausgabeslot. Deshalb können 17,94 ms und verlorene 60-Hz-Slots gleichzeitig mit framegen_behind=false auftreten.
+
+5. Präsentation und tatsächliche Displayzeitpunkte
+
+Vorher:
+MediaCodec -> Reader -> EGLImage/OES -> synchroner Detector-Readback
+ -> Luma/Matching/Filter/Analyse/Warp -> glFinish -> Slotplanung -> EGL
+ -> Buffer-Freigabe mit glFinish -> Android-Compositor
+
+Experiment:
+MediaCodec -> Reader -> EGLImage/OES mit gehaltenem AImage
+ -> wahlweise 16-Byte-Detector-Ergebnis desselben Quellbilds
+ -> Luma/Matching/Filter/Analyse/Warp -> GLsync + glFlush
+ -> Fertigstellungspoll und Slotentscheidung -> EGL
+ -> begrenzte Retirement-Queue hält AImage/EGLImage/GL-Textur bis Fence
+ -> Android-Compositor-Zeitstempel mit Quell-ID
+
+Der Pfad verwendet weiterhin EGL-Präsentationszeitstempel und die ermittelte Compositor-Phase. Ein 60-FPS-Fixed-Source-Hinweis wird ab API 30 gesetzt. Android entscheidet über den tatsächlichen Displaymodus; ein kompatibler 120-Hz-Modus kann erhalten bleiben. Der Hint ist keine 60-Hz-Garantie. Quelle: https://developer.android.com/ndk/reference/group/a-native-window
+
+Mit EGL_ANDROID_get_frame_timestamps werden maximal 64 ausstehende EGL-IDs verfolgt und Original/Zwischenbild getrennt gezählt. Pending (-2) wird erneut abgefragt. Invalid (-1) ist eine bestätigte nicht erfolgte Präsentation; abgelaufene IDs/Abfragefehler werden separat unbekannt/unsupported gehalten. Fehlt die Erweiterung oder der Display-Zeitstempel, erscheint unavailable. Ohne gültige Zeitstempel beweist der Zählerwert null keine unsichtbaren Bilder. Quelle: https://registry.khronos.org/EGL/extensions/ANDROID/EGL_ANDROID_get_frame_timestamps.txt
+
+Gültige Displayzeitpunkte liefern Mittelwert, Median, p90, p95 und Maximum der tatsächlichen Bildabstände und der Differenz zur angeforderten Präsentationszeit. Zusätzlich bleiben die letzten 32 abgeschlossenen EGL-Abfragen mit EGL-ID, Quell-ID, Bildtyp, Ziel- und Displayzeit erhalten. Das ist die maßgebliche Basis, um 16,67-ms-Abstände und 33,33-ms-Aussetzer zu unterscheiden. Bei fehlenden Gerätetimestamps ist externe Bild-/Perfetto-Messung nötig.
+
+Der asynchrone Pacer bewertet beobachtete Fertigstellung statt allein der kurzen GL-Einreichungszeit. Nach einem noch nicht fertigen Fence wartet er in begrenzten 0,5-ms-Schritten bis zur bestehenden Late-Grenze. Danach wird das Zwischenbild mit eindeutigem Grund verworfen. Bei noch ausstehender GPU-Arbeit fließt eine konservative Überlast-Untergrenze von 34 ms in den Schutz ein; das ist eine Steuerungsheuristik, keine gemessene GPU-Dauer. Die normale Wiederherstellung des Pacers bleibt erhalten. Es werden keine zusätzlichen identischen Bilder präsentiert, um FPS zu erhöhen.
+
+6. GLsync, Buffer-Lebensdauer und Fallback
+
+GLsync passt zum bestehenden GLES-3-Command-Stream auf einem Kontextthread. EGLSync bzw. exportierte native Fence-FDs wären vor allem bei Übergabe zwischen APIs/Threads sinnvoll; sie würden hier zusätzliche FD-/Interop-Lebensdauerverwaltung erfordern. Es wird kein ungesicherter Decoderbuffer an einen anderen Verbraucher übergeben. Die gewählte Lösung behält das besitzende AImage bis zum Abschluss der letzten GPU-Nutzung. Ein zusätzliches vollständiges CPU-Quellbild wird nicht angelegt.
+
+Am Ende des letzten GPU-Zugriffs werden AImage, EGLImage und GL-Textur gemeinsam in die Retirement-Queue verschoben. FIFO-Fences werden ohne Wartezeit gepollt. Maximal zwei gesunde Retirement-Einträge sind vorgesehen. Bei Backpressure wird zunächst bis zu 1 ms gewartet und anschließend nötigenfalls synchron abgeschlossen. maxImages wächst nur im Experiment von 6 auf 8, damit gehaltene Referenz-/aktuelle Bilder plus Retirement Platz haben. Die zusätzlichen Decoderbuffer können mehr Speicher binden; der konkrete Treiberverbrauch ist ungemessen.
+
+Fence-Erzeugungs-/Wartefehler schalten auf synchrones Freigeben zurück. Bei erkanntem Kontextverlust bleiben die betroffenen Besitzer bis zum Kontextabbau erhalten; es erfolgt kein vorzeitiges AImage-Dropping. Weitere Imports werden abgelehnt und die vorhandene Stream-/Decoder-Wiederherstellung angefordert. Das EGL-Objekt hält den Retirement-Besitzer bis nach Unbind/Context-Destroy. Der synchrone Pfad mit glFinish ist unverändert als Standard und Referenz verfügbar.
+
+Die AImageReader-Dokumentation beschreibt die Begrenzung gleichzeitig erworbener Images und die zugehörigen Ressourcen. Die Lebensdauer darf nicht allein aus einer kurzlebigen Hardwarebuffer-Ansicht abgeleitet werden. Quelle: https://developer.android.com/ndk/reference/group/media
+
+Die Tests beweisen FIFO- und Besitzregeln des verwendeten abstrakten Queue-Helfers, einschließlich genau einmaliger Freigabe. Sie simulieren keinen Mali-Treiber und ersetzen keinen Stopp-/Surface-/Context-Loss-Stresstest auf Android. Auch niedrigere Eingabelatenz und geringere thermische Last sind bisher nicht bewiesen.
+
+7. Detector: Statistik desselben Frames statt großem Readback
+
+GPU detector reduction nutzt dieselben gepackten Luma-Samples und ganzzahlige Differenzsummen/Änderungszahlen wie der CPU-Detector. Ein erster 8x8-Reduktionsschritt sammelt Summen, Changed-Anzahl und Sample-Anzahl; weitere 8x8-Schritte reduzieren auf ein RGBA32UI-Pixel. Das Readback beträgt 16 Byte. Bei 480x270 Samples lag die gepackte bisherige Übertragung bei 129.600 Byte. Die zusätzliche Referenz ist eine kleine gepackte Sampletextur, kein vollständiger 1080p-Frame.
+
+Der Detector erhält genau das Ergebnis des aktuellen Quellbilds. Padding-Kanäle werden ignoriert. Wiederholungen überschreiben die Referenz nicht; derselbe Schwellwert >6 und dieselben Still/Cut-Entscheidungen bleiben erhalten. Bei einem Fehler wird auf den bisherigen Readback desselben Frames zurückgefallen und die Historie zurückgesetzt. Es gibt keine Zuordnung eines älteren PBO-Ergebnisses zum neuen Quellbild und keine zusätzliche vollständige Frame-Verzögerung.
+
+Die 16-Byte-Übertragung ist weiterhin synchron. Der Ansatz spart Datenmenge, beseitigt aber nicht automatisch den glReadPixels-Stall und fügt kleine FBO-/Reduktionspässe hinzu. Ein PBO allein hätte die zeitnahe Klassifikation nicht kostenlos gemacht: unmittelbares Mapping wartet ebenfalls; ein verspätetes Ergebnis bräuchte eine komplexere Zuordnung und zusätzliche Entscheidungslatenz. Ob die hier implementierte Reduktion auf Mali netto schneller ist, bleibt zu messen.
+
+Automatisch geprüft wurden originale Produktions-Reduktionsshader in WebGL2 für 49x7 (Paddingfall), 480x270 und 1x1 Samples. Summen und Änderungszahlen stimmen ganzzahlig mit der Referenz überein. Ein weiterer Hosttest vergleicht Detector-Klassifikationen über 180 Quellbilder mit Wiederholungen, Stillstand und Schnitten.
+
+8. Shaderstrategie und erhaltene Qualität
+
+Das normale Performance+-Profil behält die bisherige selektive Bewegungsverfeinerung und den Mobile-Vektorfilter. Es gibt keine pauschale 720p-Umschaltung, keine globale Weichzeichnung und kein generelles Abschalten der Verfeinerung. Original, Performance, Balanced, Quality und Performance+ bleiben getrennt wählbar.
+
+Fused mobile refinement ist ein zusätzlicher, standardmäßig ausgeschalteter Performance+-Versuch. Die Verfeinerungsentscheidung wird in den kleinen Mobile-Filterpass gezogen; dadurch entfällt ein separater kleiner FBO-Pass. Unterschiedliche Zwischenquantisierung kann die Korrespondenzentscheidung leicht verändern. Diese Option wurde deshalb separat gemessen und ersetzt den bisherigen Vergleichspfad nicht.
+
+Die vorhandenen theoretischen OES-Abfrageeinsparungen von Performance+ bleiben erhalten. Eine niedrigere Anzahl Shader-Abfragen ist aber noch kein Beweis für weniger Mali-Ausführungszeit: Registerdruck, Tile-/FBO-Wechsel und Vollauflösungs-Warp können weiter limitieren. Die neue GPU-Stufendiagnostik soll diese Prioritäten auf dem Pixel erst belastbar bestimmen. Es wird keine ungemessene Register-, Bandbreiten- oder Vollauflösungsbeschleunigung behauptet.
+
+Die Messwerttabelle und sämtliche Szenenwerte folgen im maschinenlesbaren JSON. Die Fehlerreduktion bezieht sich auf das Verhältnis der Mittelwerte der sechs Bewegungsszenen pan, lines, grid, repetition, overlap und reveal. Reversal, Static und Cut werden separat berichtet. Die RGB-MAE-Einheit entspricht 8-Bit-Kanalwerten. Es handelt sich um synthetische Shader-Bildqualität und keine FPS-Messung.
+
+9. Dauerhafte Signatur, Versionszähler und Updates
+
+Ein eigener RSA-3072-Schlüssel wurde genau einmal erzeugt und nach der ausdrücklichen Zustimmung verschlüsselt als vier Repository-Secrets hinterlegt: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD. Die temporäre lokale Keystore-Datei wurde entfernt. Es gibt keine privaten Schlüssel, Keystore-Dateien oder Passwörter im Repository oder in diesen Ergebnissen. Der öffentliche Zertifikatfingerabdruck steht in apps/android/release-cert.sha256 und in der Build-Bestätigung am Ende dieses Berichts.
+
+Development-Build und Release-Workflow verwenden dieselben Secrets und dieselbe Prüfung. Fehlende Secrets brechen den signierenden Pfad ab; ein spontan erzeugter Ersatzschlüssel existiert nicht mehr. Die APK muss apksigner verify bestehen, den gepinnten Zertifikatfingerabdruck tragen, dev.couchjet.android heißen und exakt den zugeteilten VersionCode besitzen. Der Fehlerstatus von apksigner wird vor Auswertung seines Zertifikattextes geprüft. Keystore-Cleanup läuft im Android-Testjob mit always() und im Release-Schritt über einen früh gesetzten EXIT-Trap. Auf Hosted-Runnern wird zusätzlich deren kurzlebige Umgebung verworfen; shred kann keine universelle Garantie für physische SSD-Sektoren geben.
+
+Die signierenden Jobs sind über couchjet-android-signing workflowübergreifend serialisiert. Der einzige Zähler-Ref ist android-version-counter. Seine Metadatencommit-Nachricht enthält den letzten vergebenen Code. Ein neuer Wert ist max(UTC-Sekunden seit 2020, letzter Code + 1), begrenzt auf Androids zulässigen Bereich. Ein Rücksprung der Uhr oder ein erneuter Build erhöht weiterhin um mindestens eins. Fehlgeschlagene Builds dürfen Nummern verbrauchen. run_number wird nicht als globaler Versionszähler verwendet.
+
+Ein Zählercommit verwendet den Tree des aktuellen vertrauenswürdigen Quellcommits und hält Quellcommit sowie vorherigen Zählercommit als Eltern. Der Ref wird ohne force aktualisiert. Dadurch bleibt die Zählerhistorie vorwärtsgerichtet, ohne ältere Workflowdateien wieder einzuführen. Ein vorhandener Ref mit unerwarteter Nachricht wird nicht überschrieben; ein fehlgeschlagenes Ref-Update exportiert keine installierbare Version. Nur die ausdrücklich freigegebenen vertrauenswürdigen Signaturjobs erhalten contents: write. PR-Prüfungen laufen in einem separaten Job mit contents: read, Debug-APK und ohne Signatur-Secrets. Quelle zu Ref-Rechten/Fast-Forward: https://docs.github.com/en/rest/git/refs
+
+Wichtig für weitere Branches: Neue Entwicklungsbranches und spätere Release-Tags müssen diese Signatur-/Zählerimplementierung enthalten. Bereits existierende historische Branches/main wurden nicht ungefragt umgeschrieben. Ein alter Workflow, der noch selbst einen Testschlüssel erzeugt, darf nicht für die nächste installierbare Version verwendet werden. Die Secrets gelten repositoryweit, die korrekte Nutzung steckt aber in den jeweiligen Workflowdateien. Am sichersten gehen weitere Android-Runden von perf/android-pipeline-round3 aus; vor einer späteren Main-Übernahme müssen diese Workflowänderungen mit übernommen werden.
+
+Der Wechsel von der alten kurzlebigen Signatur auf diesen permanenten Schlüssel benötigt leider noch genau einen Übergang per Deinstallation, wenn auf dem Pixel noch eine alte Test-APK installiert ist. Dabei gehen deren lokale Daten verloren; ein Ersatzschlüssel kann Androids Signaturprüfung nicht umgehen. Für anschließend reguläre, höher versionierte Updates mit diesem permanenten Schlüssel bleibt derselbe App-Datenbereich bestehen. Dazu gehören PS5-Registrierung, manuelle Account-ID, gespeicherte Konsolen, Bild-/FrameGen-Einstellungen und Controller-Zuordnungen. Ein realer Installationstest mit Erhalt dieser Daten wurde noch nicht durchgeführt. Keine Datenmigration/Zurücksetzung wurde in den App-Code eingebaut.
+
+Der vorhandene integrierte Updater lässt sich später über -Pcouchjet.updateRepo=neocromicon/couchjet auf den Fork ausrichten. Er bezieht updates.json von GitHub Pages, akzeptiert nur passende HTTPS-Release-APK-URLs, prüft Größe und SHA-256, Paketname, VersionCode und – soweit PackageManager lesbar liefert – Signierer. Android prüft die tatsächliche APK-Signatur nochmals bei Installation. Downloads/Installation werden nicht während eines aktiven Spiels gestartet. Der Release-Feed benutzt nun denselben globalen Android-VersionCode.
+
+In dieser Runde wurde kein eigener Update-Feed und kein Release veröffentlicht. Die Test-APK hat keinen aktivierten Fork-Updatekanal. Vor einer späteren Freigabe gehören zwei echte Updates mit Datenvergleich sowie Negativtests für fremden Signierer, falsche Herkunft, Hash, Paket und Version auf das Gerät. Der Apple-/Gesamtrelease-Workflow wurde angepasst, aber nicht ausgeführt; er benötigt seine vorhandene Mac-Runner-/Apple-Konfiguration.
+
+10. Automatisierte Prüfungen und Grenzen
+
+Windows-Workspace: 717 Tests bestanden, 5 vorhandene Tests ignoriert. Vier bereits in früheren Runden an der Ausgangsbasis reproduzierte umgebungsabhängige Fehler wurden ausdrücklich ausgefiltert:
+ h264_8bit_decodes_to_nv12
+ hevc_8bit_decodes_to_nv12
+ hevc_10bit_decodes_to_p010
+ search_refused_means_pin_screen_closed
+Der Workspace ist deshalb nicht als vollständig grün ohne Ausnahmen zu bezeichnen.
+
+Ausgeführte Befehle:
+ cargo test --workspace --locked -- --skip h264_8bit_decodes_to_nv12 --skip hevc_8bit_decodes_to_nv12 --skip hevc_10bit_decodes_to_p010 --skip search_refused_means_pin_screen_closed
+ cargo clippy --workspace --all-targets --locked -- -D warnings
+ cargo clippy -p rp-media --target aarch64-linux-android --locked -- -D warnings
+ python -m unittest discover -s tools/android -p 'test_*.py'
+
+Clippy war auf Host und Android erfolgreich. Die sechs Offline-Zählertests prüfen Erstvergabe, Wiederholung, Uhr-Rücksprung, Grenze, unbekannte Tag-Nachricht, fehlgeschlagenes Update, aktuelle Quell-Tree-Nutzung und Fast-Forward-Eltern. Die 112 Media-Tests enthalten Pacing-/Überlast-/Recovery-Tests, Ledger-Gleichung/Abbruch, Queue-Besitz/FIFO und Detector-Äquivalenz. Das Gerätetreiber-Verhalten ist darin nicht emuliert.
+
+In GitHub Actions werden zusätzlich Produktionsshader-Ground-Truth-Tests, Android-Clippy, Kotlin testDebugUnitTest, Rust-NDK-Kompilierung, assembleRelease und echte APK-Signatur-/Identitätsprüfung ausgeführt. Ein neuer Kotlin-Test prüft, dass alle Pipeline-Experimente aus starten und nach erneutem Öffnen der Einstellungen erhalten bleiben. Finaler Run, Codecommit, VersionCode und Artefakthash folgen unten.
+
+Der repositoryspezifische Zusatzprüfer deslop-please war in der Umgebung nicht verfügbar. Ein Apple-/iOS-Build sowie reale PS5-/Controller-/Audio-/Netzwerkregressionstests sind nicht erfolgt. Keine dieser ausstehenden Prüfungen wird als bestanden ausgegeben.
+
+11. Nächster Pixel-Hardwaretest
+
+Die separate Anleitung Runde3-Hardwaretest.txt enthält die konkrete Matrix und Abnahmepunkte. Zuerst wird auf der neuen permanenten Signatur eine saubere Referenz eingerichtet; alle Experimente bleiben aus. Dann wird jeweils genau ein Schalter geändert und ein neuer Stream gestartet. Das Ziel bleibt 1080p/H.265/30 FPS -> gleichmäßige echte 58–60 FPS bei erhaltener Qualität. Falls nur EGL-Zähler steigen, aber Compositor-Abstände schlecht bleiben, ist das Ziel nicht erreicht.
+
+12. Vollständige synthetische Übersicht
+
+Mittlere RGB-MAE der sechs Bewegungsszenen:
+Original: 22.336416
+Performance: 19.078829; Fehlerreduktion 14.584196 %
+Balanced: 19.758873; Fehlerreduktion 11.539643 %
+Quality: 20.032171; Fehlerreduktion 10.316089 %
+Performance+: 20.088613; Fehlerreduktion 10.063402 %
+Performance+ mit optionaler Fusion: 20.190279; Fehlerreduktion 9.608241 %
+
+Szene | Original | Performance | Balanced | Quality | Performance+ | P+ Fusion | P+ ohne Refinement
+pan | 15.658376 | 11.876302 | 12.935162 | 14.388393 | 13.898358 | 13.987763 | 15.887981
+lines | 12.736182 | 11.224516 | 10.989942 | 10.378893 | 11.964591 | 11.921490 | 13.904390
+grid | 42.065383 | 40.321588 | 39.145023 | 39.423270 | 40.956194 | 41.010324 | 40.700614
+repetition | 34.193638 | 24.891210 | 28.701504 | 29.637396 | 25.606399 | 26.023132 | 25.514589
+overlap | 16.320193 | 15.174187 | 15.880647 | 15.876966 | 15.951225 | 15.970916 | 17.089711
+reveal | 13.044723 | 10.985172 | 10.900962 | 10.488109 | 12.154908 | 12.228051 | 13.891289
+reverse | 28.692164 | 28.692164 | 28.692164 | 28.692164 | 28.692164 | 28.692164 | 28.692164
+static | 0.000000 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | 0.000000
+cut | 2.145926 | 0.015067 | 0.016422 | 0.026640 | 0.012357 | 0.012357 | 0.053226
+
+GPU-Detector-Prüfwerte (across x down: Summe, Changed, Readback):
+49x7: 28870, 324, 16 Byte
+480x270: 11116480, 122512, 16 Byte
+1x1: 10, 1, 16 Byte
+
+Keine fehlgeschlagene synthetische Assertion. Ausführung mit WebGL2/SwiftShader; keine Mali-FPS-Angaben. Alle Rohwerte stehen in runde3-messwerte.json.
+
+13. Verifizierter finaler APK-Build
+
+Codecommit: e06effb2c18a4ac1122f0d1554c3e869a9f3de01
+Actions: https://github.com/neocromicon/couchjet/actions/runs/47096964194
+Ergebnis: success; Kotlin-Tests, Android/Rust-Build, APK-Identität, Zertifikat und Cleanup erfolgreich. Der separate PR-Job wurde bei diesem Push erwartungsgemäß nicht ausgeführt.
+Run 47093091028: versionCode=218459478, certificate=e59c399599c2109a48984ba66b1b1b0d5cf9c43bf44ada8533b6837c747e3cc6
+Run 47093565175: versionCode=218459885, certificate=e59c399599c2109a48984ba66b1b1b0d5cf9c43bf44ada8533b6837c747e3cc6
+Run 47096964194: versionCode=218460877, certificate=e59c399599c2109a48984ba66b1b1b0d5cf9c43bf44ada8533b6837c747e3cc6
+
+Finale APK: Couchjet-Runde3-ARM64.apk
+Größe: 30586942 Byte
+SHA-256: b1b35a52dad317f4855a5b8ea1821574dba21a2766ef5872feabe1d1219a0589
+Application-ID: dev.couchjet.android; ABI arm64-v8a
+
+Die gleichen Zertifikate und streng steigenden VersionCodes sind über drei erfolgreiche Actions-Builds belegt. Der letzte enthält auch die Korrektur des Counter-Trees nach einer Workflowänderung. Das ist ein Signatur-/Versionsnachweis, kein realer Installations- oder Datenmigrationstest. Zwischenzeitliche fehlgeschlagene Zählerjobs haben keine ersatzsignierten APKs veröffentlicht; ihr Cleanup war erfolgreich.
+
+14. Geänderte Dateien und Codecommits
+
+M	.github/workflows/android-build.yml
+M	.github/workflows/release.yml
+M	apps/android/app/src/main/kotlin/dev/couchjet/android/AppSettings.kt
+M	apps/android/app/src/main/kotlin/dev/couchjet/android/NativeWindow.kt
+M	apps/android/app/src/main/kotlin/dev/couchjet/android/Settings.kt
+M	apps/android/app/src/main/kotlin/dev/couchjet/android/StreamActivity.kt
+M	apps/android/app/src/test/kotlin/dev/couchjet/android/FrameGenerationSettingsTest.kt
+M	apps/android/release-cert.sha256
+M	crates/rp-ffi/src/lib.rs
+M	crates/rp-media/src/android/framegen.rs
+M	crates/rp-media/src/android/gl.rs
+M	crates/rp-media/src/android/mod.rs
+M	crates/rp-media/src/android/profiling.rs
+A	crates/rp-media/src/android/reduction.rs
+A	crates/rp-media/src/android/retire.rs
+A	crates/rp-media/src/android/shaders/detector_reduce.frag
+M	crates/rp-media/src/dedup.rs
+A	crates/rp-media/src/fence_queue.rs
+M	crates/rp-media/src/frame_quality.rs
+M	crates/rp-media/src/lib.rs
+A	crates/rp-media/src/lifecycle.rs
+M	crates/rp-media/src/pace.rs
+A	tools/android/.gitignore
+A	tools/android/signing.sh
+A	tools/android/test_version_code.py
+A	tools/android/version_code.py
+M	tools/framegen/synthetic.js
+
+9b8aa9aeaed56ed72e0d65bfb731c6f760916456 Use permanent fork signing secrets, certificate verification and durable global Android versions
+727ebe35928e27f52f76de841a562746069a18d8 Add sparse timer batches, lifecycle accounting, same-frame detector reduction and experimental fences
+638872325689397b14eb8b47478e74ea0c26e4e7 Harden context-loss retirement, compositor accounting and exact GPU reduction tests
+b09a3d79928a311ded04993b33da21b410034fe6 Account completed asynchronous work in pacing and retain buffers through context teardown
+9d84fd29e4f6543b9fb090dd77b68d981dab6e40 Clarify allocator API failures and complete Android lint fixes
+f91e8d923a8d7ac42198428a2655b0c7524cb0fc Separate read-only PR validation from explicitly authorized signing jobs and global version allocation
+536d6cbf6109f6fc9cc0983250a3ba19c8ebbf57 Expose exact interpolation rejection reasons without changing pacer decisions
+e869b710bf4c9912ce57847b8b3cc58ec751782d Finish legacy skip accounting, bound fence fallback and validate durable version allocation
+c3abd237fbc9091e227574ff0c1d412274b6aaf8 Exclude generated Python bytecode from Android tooling
+1fa8f12c8ef8f91cb664e1467d072b61ffd0b137 Trace source IDs through compositor timestamps and distinguish async submission from completion
+e06effb2c18a4ac1122f0d1554c3e869a9f3de01 Base counter merges on the trusted source tree and retain complete profiling configuration
+
+Der anschließende reine Dokumentationscommit speichert diesen Bericht und die beiden Anleitungen. Die vollständige Liste einschließlich dieses Commits steht in Runde3-Dateien-und-Commits.txt. Der Patch ist ein zusammengefasster git-diff relativ zur gesicherten Ausgangsbasis, enthält keine generierten Zwischenartefakte und kann mit git apply geprüft werden. Der APK-Code entspricht dem oben genannten getesteten Codecommit.
