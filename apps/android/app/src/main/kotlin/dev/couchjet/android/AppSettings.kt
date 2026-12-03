@@ -44,8 +44,9 @@ enum class FrameGenerationQuality(val id: Int, val title: String, val detail: St
     Original(0, "Original", "Reference algorithm"),
     Performance(1, "Performance", "Small reliability map; lowest additional cost"),
     Balanced(2, "Balanced", "Denser reliability map and fine edge detection"),
-    AdaptiveRGB(5, "Adaptive RGB", "Cached color patches with reference refinement; experimental"),
     PerformancePlus(4, "Performance+", "Mobile luma search and low-bandwidth reconstruction"),
+    AdaptiveRGB(5, "Adaptive RGB", "Cached color patches with reference refinement; experimental"),
+    AdaptiveSelect(6, "Adaptive Select", "Hierarchical color donors with difficult-region fallback; experimental"),
     Quality(3, "Quality", "Finest reliability map and refined inverse warping"),
 }
 

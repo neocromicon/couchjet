@@ -61,7 +61,8 @@ try {
       program('analyze.frag',defines);program(p===4?'mobile_filter.frag':'filter.frag',defines);program(p===4?'mobile.frag':'adaptive.frag',defines);
     }
     const refineMobile=program("mobile_filter.frag","#define PERFORMANCE\n#define REFINE_ONLY\n");
-    const adaptiveFilter=program('adaptive_filter.frag','#define PERFORMANCE\n');
+    const adaptiveFilter=program('adaptive_filter.frag','#define PERFORMANCE\n#define MATCH_ASSISTED\n#define RESEARCH_MODES\n');
+    const selectionFilter=program('adaptive_filter.frag','#define PERFORMANCE\n');
     const cachedFilter=program('adaptive_filter.frag','#define PERFORMANCE\n#define CACHED_ALL\n');
     const adaptiveWarp=program('adaptive_mobile.frag','#define PERFORMANCE\n');
     const matchWithMeta=program('match.frag','#define CROSS\n#define REFINE\n#define MATCH_META\n');
@@ -175,7 +176,7 @@ try {
         draw(matchWithMeta,flow,[['earlier',ep[0]],['later',lp[0]],['coarse',coarse]],{px:[1/ep[0].w,1/ep[0].h]});
         gl.drawBuffers([gl.COLOR_ATTACHMENT0]);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT1,gl.TEXTURE_2D,null,0);
         for(let strategy=0;strategy<4;strategy++){
-          draw(strategy===1?cachedFilter:adaptiveFilter,filtered,[['flow',flow],['luma_earlier',ep[0]],['luma_later',lp[0]],['earlier',e],['later',l],['matcher_meta',meta]],{...common,strategy:[strategy]});
+          draw(strategy===1?cachedFilter:strategy===0?selectionFilter:adaptiveFilter,filtered,[['flow',flow],['luma_earlier',ep[0]],['luma_later',lp[0]],['earlier',e],['later',l],['matcher_meta',meta]],{...common,strategy:[strategy]});
           const masks=texture(flow.w,flow.h),history=texture(flow.w,flow.h);
           draw(analyze[3],masks,[['flow',filtered],['luma_earlier',ep[0]],['luma_later',lp[0]],['history',history]],common);
           const inputs=[['earlier',e],['later',l],['flow',filtered],['masks',masks]];
@@ -275,7 +276,7 @@ try {
         draw(matchWithMeta,flow,[['earlier',ep[0]],['later',lp[0]],['coarse',coarse]],{px:[1/ep[0].w,1/ep[0].h]});gl.drawBuffers([gl.COLOR_ATTACHMENT0]);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT1,gl.TEXTURE_2D,null,0);
         for(let strategy=0;strategy<4;strategy++){
           const label=['hierarchical','adaptive_rgb','matcher_assisted','spatial_study'][strategy],masks=texture(flow.w,flow.h),history=historyMasks.get(label)||texture(flow.w,flow.h);
-          draw(strategy===1?cachedFilter:adaptiveFilter,filtered,[['flow',flow],['luma_earlier',ep[0]],['luma_later',lp[0]],['earlier',e],['later',l],['matcher_meta',meta]],{...common,strategy:[strategy]});
+          draw(strategy===1?cachedFilter:strategy===0?selectionFilter:adaptiveFilter,filtered,[['flow',flow],['luma_earlier',ep[0]],['luma_later',lp[0]],['earlier',e],['later',l],['matcher_meta',meta]],{...common,strategy:[strategy]});
           draw(analyze[3],masks,[['flow',filtered],['luma_earlier',ep[0]],['luma_later',lp[0]],['history',history]],common);
           draw(adaptiveWarp,out,[['earlier',e],['later',l],['flow',filtered],['masks',masks]],common);const made=record(label);
           if(strategy===1)check(made.every((x,i)=>Math.abs(x-pplus[i])<=1),'cached production equivalence '+name+' pair '+pair);
@@ -288,7 +289,7 @@ try {
     for(let mask=1;mask<16;mask++){
       let defines='#define PERFORMANCE\n#define CACHED_ALL\n';
       for(const [bit,name]of [[1,'NO_OCCLUSION'],[2,'NO_CONFIDENCE'],[4,'NO_EDGE'],[8,'NO_ADAPTIVE']])if(!(mask&bit))defines+='#define '+name+'\n';
-      if(!(mask&3))defines+='#define NO_MASK\n';program('adaptive_filter.frag',defines);program('adaptive_mobile.frag',defines);
+      if(!(mask&3))defines+='#define NO_MASK\n';program('adaptive_filter.frag',defines);program('adaptive_filter.frag',defines.replace('#define CACHED_ALL\n',''));program('adaptive_mobile.frag',defines);
     }
 
     // Production integer detector reduction, including a partial packed column.

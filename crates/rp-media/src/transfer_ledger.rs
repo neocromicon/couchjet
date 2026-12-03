@@ -46,6 +46,7 @@ pub struct TransferLedger {
     trace: VecDeque<String>,
     evicted_unknown: u64,
     latencies: Vec<u64>,
+    acquire_waits: Vec<u64>,
 }
 impl TransferLedger {
     pub fn event(&mut self, pts: u64, stage: Stage, now: u64) {
@@ -89,6 +90,12 @@ impl TransferLedger {
     pub fn count(&mut self, name: &'static str) {
         *self.counts.entry(name).or_default() += 1;
     }
+    pub fn acquire_wait(&mut self, us: u64) {
+        if self.acquire_waits.len() == 256 {
+            self.acquire_waits.remove(0);
+        }
+        self.acquire_waits.push(us);
+    }
     pub fn snapshot(&self, now: u64) -> String {
         let n = |name| self.counts.get(name).copied().unwrap_or(0);
         let route_pending = n("decoded").saturating_sub(n("hidden") + n("render_start"));
@@ -103,6 +110,22 @@ impl TransferLedger {
                 + n("render_failed")
                 + route_pending
                 + release_pending_total;
+        let acquire_pending = n("acquire_handles_received").saturating_sub(
+            n("acquired") + n("stopped_before_acquire_ready") + n("acquire_fence_failed"),
+        );
+        let mut waits = self.acquire_waits.clone();
+        waits.sort_unstable();
+        let acquire_stats = if waits.is_empty() {
+            "unavailable".into()
+        } else {
+            format!(
+                "n={} median_us={} p95_us={} max_us={}",
+                waits.len(),
+                waits[waits.len() / 2],
+                waits[(waits.len() * 95).div_ceil(100).saturating_sub(1)],
+                waits[waits.len() - 1]
+            )
+        };
         let mut pending = 0;
         let mut aged = 0;
         let mut release_pending = 0;
@@ -131,7 +154,7 @@ impl TransferLedger {
             )
         };
         format!(
-            "CodecReader same_pts_epoch cumulative {:?} decoded_balance_ok={balance} route_pending={route_pending} release_pending_total={release_pending_total} acquired_retained_or_pending={reader_retained}\nrendered_not_yet_acquired={pending} age_over_100ms_unknown={aged} release_call_pending={release_pending} evicted_unresolved={}; these are observations, not confirmed decoder losses\ndecode_to_acquire {}\n{}",
+            "CodecReader same_pts_epoch cumulative {:?} decoded_balance_ok={balance} route_pending={route_pending} release_pending_total={release_pending_total} acquired_retained_or_pending={reader_retained} acquire_handle_pending={acquire_pending}\nacquire_fence_wait {acquire_stats}\nrendered_not_yet_acquired={pending} age_over_100ms_unknown={aged} release_call_pending={release_pending} evicted_unresolved={}; these are observations, not confirmed decoder losses\ndecode_to_acquire {}\n{}",
             self.counts,
             self.evicted_unknown,
             stats,

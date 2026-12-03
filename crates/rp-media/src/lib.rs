@@ -31,6 +31,7 @@ pub mod lifecycle;
 pub mod source_clock;
 pub mod transfer_ledger;
 pub mod latest;
+pub mod acquire_wait;
 pub mod fence_queue;
 pub mod motion;
 pub mod pace;

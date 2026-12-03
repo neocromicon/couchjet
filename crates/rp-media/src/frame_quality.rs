@@ -118,7 +118,7 @@ impl Config {
 
     pub fn analysis_size(self, luma: (u32, u32), flow: (u32, u32)) -> (u32, u32) {
         match self.profile {
-            1 | 4 | 5 => flow,
+            1 | 4..=6 => flow,
             2 => (luma.0.div_ceil(2), luma.1.div_ceil(2)),
             _ => luma,
         }
@@ -141,7 +141,7 @@ pub fn configure(profile: i32, features: i32, debug: i32, consistency: f32, resi
     let fb = (finite(consistency, 1.5).clamp(0.25, 8.0) * 16.0).round() as u64;
     let photo = (finite(residual, 0.12).clamp(0.02, 0.5) * 255.0).round() as u64;
     CONFIG.store(
-        ((profile.clamp(0, 5) as u64) << 25)
+        ((profile.clamp(0, 6) as u64) << 25)
             | ((features as u64 & ALL as u64) << 2)
             | ((debug.clamp(0, 5) as u64) << 6)
             | (fb << 9)
@@ -169,7 +169,7 @@ mod tests {
     fn invalid_jni_input_is_bounded() {
         configure(99, -1, 99, f32::NAN, f32::INFINITY);
         let c = current();
-        assert_eq!((c.profile, c.features, c.debug), (5, 15, 5));
+        assert_eq!((c.profile, c.features, c.debug), (6, 15, 5));
         assert!((c.consistency - 1.5).abs() < 0.01);
         assert!((c.residual - 0.12).abs() < 0.005);
     }

@@ -278,7 +278,7 @@ impl Quality {
         let marker = "// quality.glsl is inserted here by the host.";
         let analysis = ANALYZE.replace(marker, QUALITY_COMMON);
         let reconstruction = (if config.profile >= 4 {
-            if config.profile == 5 {
+            if config.profile >= 5 {
                 include_str!("shaders/adaptive_mobile.frag")
             } else {
                 include_str!("shaders/mobile.frag")
@@ -290,7 +290,7 @@ impl Quality {
         let mut defines = String::from(match config.profile {
             1 => "#define PERFORMANCE\n",
             3 => "#define QUALITY\n",
-            4 | 5 => "#define PERFORMANCE\n",
+            4..=6 => "#define PERFORMANCE\n",
             _ => "",
         });
         for (bit, name) in [
@@ -323,7 +323,7 @@ impl Quality {
                     defines.clone()
                 },
                 if config.profile >= 4 {
-                    if config.profile == 5 {
+                    if config.profile >= 5 {
                         include_str!("shaders/adaptive_filter.frag")
                     } else {
                         include_str!("shaders/mobile_filter.frag")
@@ -939,7 +939,19 @@ impl Gl {
         };
         // SAFETY: the context is current.
         match unsafe { glGetError() } {
-            0 => Ok(this),
+            0 => {
+                crate::frame_quality::pin(
+                    "runtime_profile",
+                    format!(
+                        "requested_profile={} effective_profile={} source_size={}x{}",
+                        config.profile,
+                        this.quality.as_ref().map_or(0, |q| q.config.profile),
+                        size.0,
+                        size.1
+                    ),
+                );
+                Ok(this)
+            }
             error => Err(format!("OpenGL error {error:#x} while setting up")),
         }
     }
