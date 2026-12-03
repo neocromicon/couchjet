@@ -38,6 +38,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release:
+    concurrency:
+      group: couchjet-android-signing
+      cancel-in-progress: false
     runs-on: xcode-27
     # Developer ID signing for the Mac app (apps/apple/scripts/release-mac.sh); empty = ad hoc.
     env:
@@ -120,14 +123,19 @@ jobs:
           test -n "$PIN" || { echo "apps/android/release-cert.sha256 is missing: pin the release key first"; exit 1; }
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.1.12297006" >/dev/null
           cargo install cargo-ndk --locked
-          export COUCHJET_KEYSTORE="$RUNNER_TEMP/release.jks"
-          trap 'rm -f "$COUCHJET_KEYSTORE"' EXIT
+          sh tools/android/signing.sh prepare
+          GH_TOKEN="${{ github.token }}" python3 tools/android/version_code.py
+          # GITHUB_ENV becomes visible on the next step; read only our public allocator output.
+          export ANDROID_VERSION_CODE=$(sed -n "s/^ANDROID_VERSION_CODE=//p" "$GITHUB_ENV" | tail -1)
+          export COUCHJET_KEYSTORE="$RUNNER_TEMP/couchjet-release.jks"
+          trap 'sh tools/android/signing.sh cleanup' EXIT
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$COUCHJET_KEYSTORE"
           (cd apps/android && ./gradlew --no-daemon assembleRelease \
-            -Pcouchjet.versionCode="$BUILD" -Pcouchjet.versionName="$VERSION" \
+            -Pcouchjet.versionCode="$ANDROID_VERSION_CODE" -Pcouchjet.versionName="$VERSION" \
             -Pcouchjet.updateRepo="$GITHUB_REPOSITORY")
           APK="dist-extra/Couchjet-$VERSION.apk"
           cp apps/android/app/build/outputs/apk/release/app-release.apk "$APK"
+          sh tools/android/signing.sh verify "$APK"
           # Installed apps refuse an APK signed by any other key, so a wrong keystore secret would
           # publish an update nobody can install. Pinned in apps/android/release-cert.sha256
           # (the signer's "certificate SHA-256 digest" from `apksigner verify --print-certs`, which

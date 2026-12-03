@@ -3,7 +3,7 @@ name: Build Couchjet Android
 on:
   workflow_dispatch:
   push:
-    branches: [feat/android-adaptive-frame-generation, perf/android-framegen-mobile]
+    branches: [feat/android-adaptive-frame-generation, perf/android-framegen-mobile, perf/android-pipeline-round3]
   pull_request:
     paths:
       - 'apps/android/**'
@@ -55,29 +55,44 @@ jobs:
           cargo clippy -p rp-media --target aarch64-linux-android --locked -- -D warnings
           node tools/framegen/run.mjs
 
-      - name: Generate test signing key
-        run: |
-          keytool -genkeypair \
-            -keystore "$RUNNER_TEMP/couchjet-test.jks" \
-            -storetype JKS \
-            -storepass android \
-            -keypass android \
-            -alias couchjet \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 3650 \
-            -dname "CN=Couchjet Test"
+      - name: Permanent signing prerequisites
+        if: github.event_name != 'pull_request'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          COUCHJET_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          COUCHJET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          COUCHJET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: sh tools/android/signing.sh prepare
 
-      - name: Build Android APK
+      - name: Allocate repository-wide versionCode
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/android/version_code.py
+
+      - name: Build signed Android APK
+        if: github.event_name != 'pull_request'
         working-directory: apps/android
         env:
-          COUCHJET_KEYSTORE: ${{ runner.temp }}/couchjet-test.jks
-          COUCHJET_KEYSTORE_PASSWORD: android
-          COUCHJET_KEY_ALIAS: couchjet
-          COUCHJET_KEY_PASSWORD: android
+          COUCHJET_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          COUCHJET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          COUCHJET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon testDebugUnitTest assembleRelease -Pcouchjet.posthogKey=
+          ./gradlew --no-daemon testDebugUnitTest assembleRelease -Pcouchjet.posthogKey= -Pcouchjet.versionCode="$ANDROID_VERSION_CODE"
+
+      - name: Verify APK certificate, application ID and version
+        if: github.event_name != 'pull_request'
+        run: sh tools/android/signing.sh verify apps/android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Untrusted PR compile and tests without release secrets
+        if: github.event_name == 'pull_request'
+        working-directory: apps/android
+        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug -Pcouchjet.posthogKey=
+
+      - name: Remove temporary keystore
+        if: always() && github.event_name != 'pull_request'
+        run: sh tools/android/signing.sh cleanup
 
       - name: Upload frame-generation measurements
         if: always()
